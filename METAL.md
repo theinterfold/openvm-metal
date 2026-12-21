@@ -52,6 +52,8 @@ On an M5 Pro with 24 GB, the original Metal port and an intermediate build proce
 
 The two updated totals averaged 131.75 s, a **2.09× speedup** over the original Metal run. The build included CPU and GPU changes. The measurements preceded the final row-folding change. They exclude setup, guest metering, prefix execution, the full aggregation tree and the final wrapper. They establish neither a 10× speedup nor parity with CUDA.
 
+A separate check on the final backend used the release worker and the middle 17 proofs. Proving and verification took 40.785 s, down from 86.136 s on the original release build (2.11×). Including startup, guest metering and prefix execution, the command took 117.66 s, down from 161.08 s (1.37×). All 17 proofs verified on both builds. These timings include host activity that can vary between runs.
+
 The standalone example uses synthetic traces. Its CPU and GPU modes share the updated host code. Its timings answer a different question from the table. No private workload or original deployment artifacts are required or included.
 
 ## Validation limits

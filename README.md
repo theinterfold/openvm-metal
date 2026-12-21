@@ -10,20 +10,54 @@ Use a native `arm64` terminal on macOS. You need Xcode Command Line Tools and [r
 git clone https://github.com/hmzakhalid/openvm-metal.git
 cd openvm-metal/worker/metal-tests
 rustup toolchain install 1.91.1 --profile minimal
-OPENVM_METAL=1 cargo +1.91.1 test --release --locked --test metal_prove checked_gpu_proof_verifies -- --exact
+OPENVM_METAL=1 cargo +1.91.1 run --release --locked --example prove
 ```
 
-The first build downloads Rust dependencies. During the test, the runtime compiles the Metal shaders. Confirm that **one test passed**. The test generates a proof, compares the accelerated values with CPU calculations and verifies the proof. It fails if the NTT, Merkle and WHIR kernels did not run.
+The first build downloads Rust dependencies. The runtime compiles the Metal shaders on your Mac. Look for `verification: all 4 proofs verified`, `GPU fallbacks to the CPU: 0` and `OK`. The example requires GPU work in NTT, Merkle and WHIR. A zero count for GKR input is normal for this workload.
 
-## More tests
+The example uses 12 AIRs (constraint systems) with Fibonacci, interaction, cached and preprocessed traces. It generates keys locally, warms up once, then reports the median time to generate and verify a proof over three runs. Keep the test-only `OPENVM_METAL_FAULT` variable unset.
 
-Run the suite from `worker/metal-tests`. It covers CPU comparisons, forced fallback and a negative control that checks whether a corrupt result is detected.
+## Compare the same proof on CPU and Metal
+
+Run these commands in the same terminal, one at a time. The process reads the backend settings once at startup.
 
 ```sh
+OPENVM_METAL=0 OPENVM_METAL_CHECK=0 cargo +1.91.1 run --release --locked --example prove
+OPENVM_METAL=1 OPENVM_METAL_CHECK=0 cargo +1.91.1 run --release --locked --example prove
+```
+
+Divide the CPU median by the Metal median. A ratio above one means Metal finished sooner. Small proofs can favor the CPU. This compares the two modes of the same checkout. It does not measure the gain over an earlier Metal revision.
+
+### Mac Studio and larger workloads
+
+The default largest trace has 65,536 rows. Use `--log-height 18` for 262,144 rows. The example accepts 16, 17 and 18.
+
+```sh
+OPENVM_METAL=0 OPENVM_METAL_CHECK=0 cargo +1.91.1 run --release --locked --example prove -- --log-height 18
+OPENVM_METAL=1 OPENVM_METAL_CHECK=0 cargo +1.91.1 run --release --locked --example prove -- --log-height 18
+```
+
+On one M5 Pro with 24 GB, these commands gave the following results. These are sample measurements. They do not predict results on an Ultra.
+
+| Largest trace | CPU | Metal | Speedup |
+| --- | ---: | ---: | ---: |
+| 65,536 rows | 733.88 ms | 440.79 ms | 1.66× |
+| 262,144 rows | 2.18 s | 950.49 ms | 2.29× |
+
+Record the chip, GPU core count, memory, macOS version, commit from `git rev-parse --short HEAD`, proof size and both medians. Use the same inputs and settings across machines. Leave the Mac on AC power and close other GPU workloads. Do not include serial numbers or private proof data.
+
+## Check correctness
+
+For an untimed check of the example, run `OPENVM_METAL=1 OPENVM_METAL_CHECK=1 cargo +1.91.1 run --release --locked --example prove`.
+
+Run the following from `worker/metal-tests`. The first command generates a proof, compares accelerated values with the CPU and verifies the proof. The test asserts that the NTT, Merkle and WHIR kernels ran. The second runs the full set of regular tests, including forced CPU fallback and a negative control.
+
+```sh
+OPENVM_METAL=1 cargo +1.91.1 test --release --locked --test metal_prove checked_gpu_proof_verifies -- --exact
 OPENVM_METAL=1 cargo +1.91.1 test --release --locked --tests -- --test-threads=1
 ```
 
-The suite leaves large benchmarks disabled by default. On a Mac Studio with an Ultra chip, start with the same commands. Record the chip, GPU core count, memory, macOS version and commit from `git rev-parse --short HEAD`. Do not include serial numbers or private proof data.
+For the first command, confirm that **one test passed**. A platform without macOS can compile out the Metal tests. The suite leaves large benchmarks disabled by default.
 
 ## Use the backend in a project
 

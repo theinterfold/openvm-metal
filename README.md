@@ -44,6 +44,14 @@ On one M5 Pro with 24 GB, these commands gave the following results. These are s
 | 65,536 rows | 733.88 ms | 440.79 ms | 1.66× |
 | 262,144 rows | 2.18 s | 950.49 ms | 2.29× |
 
+On one Mac Studio with an M5 Ultra (64 GPU cores, 256 GB, macOS 27.2, commit `e23171b`), two alternating passes gave the following medians. All proofs verified with no GPU fallbacks. The Ultra's CPU is faster, so the CPU column shrinks more than the Metal column on these small proofs.
+
+| Largest trace | CPU | Metal | Speedup |
+| --- | ---: | ---: | ---: |
+| 65,536 rows | 680.78 ms | 577.73 ms | 1.18× |
+| 131,072 rows | 967.37 ms | 704.91 ms | 1.37× |
+| 262,144 rows | 1.46 s | 919.08 ms | 1.59× |
+
 Record the chip, GPU core count, memory, macOS version, commit from `git rev-parse --short HEAD`, proof size and both medians. Use the same inputs and settings across machines. Leave the Mac on AC power and close other GPU workloads. Do not include serial numbers or private proof data.
 
 ## Check correctness
@@ -63,7 +71,7 @@ For the first command, confirm that **one test passed**. A platform without macO
 
 The [backend](stark-backend) is based on [OpenVM stark-backend v2.0.1](https://github.com/openvm-org/stark-backend/tree/362c7ad8c6b042b320471a137e3eadec7ec69a44). The example uses the row-major CPU prover with Metal enabled. See [integration and measurements](METAL.md) for the Cargo configuration, memory controls and limits.
 
-This experimental build was tested on an M5 Pro with 24 GB of unified memory. Mac Studio Ultra measurements are welcome. The sample is a backend proof with synthetic traces. It does not execute a RISC-V guest or produce an EVM receipt.
+This experimental build was tested on an M5 Pro with 24 GB and an M5 Ultra with 256 GB of unified memory. The sample is a backend proof with synthetic traces. It does not execute a RISC-V guest or produce an EVM receipt.
 
 ## Licenses
 

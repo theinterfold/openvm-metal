@@ -58,15 +58,29 @@ A separate check on the final backend used the release worker and the middle 17 
 
 On a Mac Studio with an M5 Ultra (64 GPU cores, 256 GB, macOS 27.2, commit `e23171b`), the first eight application segments of the public CRISP guest (OpenVM v2.0.2) were proved with the SDK's 8 GiB segment memory budget and the default Rayon pool. Each mode ran twice, in opposite order. The table gives medians per segment. Trace generation and proving exclude guest metering (5.7 s in every mode).
 
-| Mode | Segments in the guest | Trace generation | Proving | Whole guest, estimated |
+| Mode | Segments in the guest | Trace generation | Proving | Segment work for the guest, estimated |
 | --- | ---: | ---: | ---: | ---: |
 | Upstream stark-backend v2.0.1 | 407 | 0.40 s | 11.10 s | 78.0 min |
 | This fork, `OPENVM_METAL=0` | 407 | 0.39 s | 8.89 s | 62.9 min |
 | This fork, `OPENVM_METAL=1` | 740 | 0.26 s | 1.30 s | 19.2 min |
 
-The estimate multiplies the segment count by the per-segment medians. With Metal on, the whole guest is about **4.1×** faster than upstream. The CPU changes alone give about 1.24×. Each Metal segment recorded NTT, Merkle, WHIR, GKR and GKR input steps on the GPU and no fallbacks.
+The estimate multiplies the segment count by the per-segment medians of trace generation and proving. It covers only that work. It excludes guest metering, aggregation and the final wrapper, so it is not a whole-guest or end-to-end speedup. On that segment work, Metal is about **4.1×** faster than upstream. The CPU changes alone give about 1.24×. Each Metal segment recorded NTT, Merkle, WHIR, GKR and GKR input steps on the GPU and no fallbacks.
 
-With Metal on, the memory model charges the GPU working set, so the same budget cuts about 51% as many trace cells per segment and the guest needs 740 segments instead of 407. The aggregation tree grows with the segment count. That cost is outside these numbers.
+With Metal on, the memory model charges the GPU working set, so the same budget cuts about 51% as many trace cells per segment and the guest needs 740 segments instead of 407. The aggregation tree grows with the segment count, so aggregation takes more proofs with Metal on. Its cost was not measured and can reduce the end-to-end gain.
+
+#### Parallel segment workers
+
+Proving several segments at once in one process also helps with Metal on: the CPU evaluates constraints for one segment while the GPU works on another. Each run proved the first 24 segments with a pipeline whose workers share the process's Rayon pool and Metal context. Metal runs used `OPENVM_METAL_POOL_GIB=4`. Each Metal worker count ran twice, up and then down, and upstream ran before and after them. The machine was not idle (load average 24–43), so upstream here is slower than in the table above.
+
+| Mode | Workers | Wall time per segment | Segment work for the guest, estimated | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream stark-backend v2.0.1 | 4 | 7.22 s | 49.0 min | 116 GB |
+| This fork, `OPENVM_METAL=1` | 1 | 1.72 s | 21.2 min | 12.5 GB |
+| This fork, `OPENVM_METAL=1` | 2 | 1.25 s | 15.4 min | 17.7 GB |
+| This fork, `OPENVM_METAL=1` | 3 | 1.21 s | 14.9 min | 22 GB |
+| This fork, `OPENVM_METAL=1` | 4 | 1.16 s | 14.2 min | 26 GB |
+
+Wall time per segment includes trace generation and proving. On this segment work, four Metal workers are about 3.4× faster than four upstream workers. Most of the gain over one worker comes with the second. The same exclusions apply: metering, aggregation of 740 rather than 407 segments, and the wrapper. In a separate four-worker run, each of the 24 segment proofs passed the verifier against the application verifying key. That check does not cover the links between segments.
 
 A single-threaded check (`RAYON_NUM_THREADS=1`) on segment 0 compared the fork with upstream. The application verifying key was byte-identical in all three modes. With Metal off, the segment proof was byte-identical to upstream. With Metal on, the segment boundaries differ, so the proof cannot be compared byte for byte. The stock v2.0.1 CPU verifier accepted it against the same verifying key and rejected a copy with one changed byte.
 

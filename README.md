@@ -7,7 +7,7 @@ Generate and verify an OpenVM STARK proof on an Apple silicon Mac. The Rust prov
 Use a native `arm64` terminal on macOS. You need Xcode Command Line Tools and [rustup](https://rustup.rs/). If `xcode-select -p` fails, run `xcode-select --install` and finish the installer first.
 
 ```sh
-git clone https://github.com/hmzakhalid/openvm-metal.git
+git clone https://github.com/theinterfold/openvm-metal.git
 cd openvm-metal/worker/metal-tests
 rustup toolchain install 1.91.1 --profile minimal
 OPENVM_METAL=1 cargo +1.91.1 run --release --locked --example prove

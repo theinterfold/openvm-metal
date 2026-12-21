@@ -1,0 +1,189 @@
+use std::sync::{Arc, Mutex};
+
+use p3_air::{AirBuilder, AirBuilderWithPublicValues, ExtensionBuilder, PairBuilder};
+use p3_field::PrimeCharacteristicRing;
+use p3_matrix::{dense::RowMajorMatrixView, stack::VerticalPair};
+
+use super::{PartitionedAirBuilder, ViewPair};
+use crate::{
+    config::{StarkProtocolConfig, Val},
+    interaction::{Interaction, InteractionBuilder},
+};
+
+mod check_constraints;
+
+pub use check_constraints::{
+    check_constraints, check_logup, debug_constraints_and_interactions, AirProofRawInput,
+};
+
+use crate::interaction::BusIndex;
+
+thread_local! {
+   pub static USE_DEBUG_BUILDER: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+}
+
+/// An `AirBuilder` which asserts that each constraint is zero, allowing any failed constraints to
+/// be detected early.
+pub struct DebugConstraintBuilder<'a, SC: StarkProtocolConfig> {
+    pub air_name: &'a str,
+    pub row_index: usize,
+    pub preprocessed: ViewPair<'a, Val<SC>>,
+    pub partitioned_main: Vec<ViewPair<'a, Val<SC>>>,
+    pub is_first_row: Val<SC>,
+    pub is_last_row: Val<SC>,
+    pub is_transition: Val<SC>,
+    pub public_values: &'a [Val<SC>],
+    pub has_common_main: bool,
+}
+
+impl<'a, SC> AirBuilder for DebugConstraintBuilder<'a, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    type F = Val<SC>;
+    type Expr = Val<SC>;
+    type Var = Val<SC>;
+    type M = VerticalPair<RowMajorMatrixView<'a, Val<SC>>, RowMajorMatrixView<'a, Val<SC>>>;
+
+    /// It is difficult to horizontally concatenate matrices when the main trace is partitioned, so
+    /// we disable this method in that case.
+    fn main(&self) -> Self::M {
+        if self.partitioned_main.len() == 1 {
+            self.partitioned_main[0]
+        } else {
+            panic!("Main trace is either empty or partitioned. This function should not be used.")
+        }
+    }
+
+    fn is_first_row(&self) -> Self::Expr {
+        self.is_first_row
+    }
+
+    fn is_last_row(&self) -> Self::Expr {
+        self.is_last_row
+    }
+
+    fn is_transition_window(&self, size: usize) -> Self::Expr {
+        if size == 2 {
+            self.is_transition
+        } else {
+            panic!("only supports a window size of 2")
+        }
+    }
+
+    fn assert_zero<I: Into<Self::Expr>>(&mut self, x: I) {
+        assert_eq!(
+            x.into(),
+            Val::<SC>::ZERO,
+            "constraints had nonzero value on air {},row {}",
+            self.air_name,
+            self.row_index
+        );
+    }
+
+    fn assert_eq<I1: Into<Self::Expr>, I2: Into<Self::Expr>>(&mut self, x: I1, y: I2) {
+        let x = x.into();
+        let y = y.into();
+        assert_eq!(
+            x, y,
+            "values didn't match on air {}, row {}: {} != {}",
+            self.air_name, self.row_index, x, y
+        );
+    }
+}
+
+impl<SC> PairBuilder for DebugConstraintBuilder<'_, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    fn preprocessed(&self) -> Self::M {
+        self.preprocessed
+    }
+}
+
+impl<SC> ExtensionBuilder for DebugConstraintBuilder<'_, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    type EF = SC::EF;
+    type ExprEF = SC::EF;
+    type VarEF = SC::EF;
+
+    fn assert_zero_ext<I>(&mut self, x: I)
+    where
+        I: Into<Self::ExprEF>,
+    {
+        assert_eq!(
+            x.into(),
+            SC::EF::ZERO,
+            "constraints had nonzero value on row {}",
+            self.row_index
+        );
+    }
+
+    fn assert_eq_ext<I1, I2>(&mut self, x: I1, y: I2)
+    where
+        I1: Into<Self::ExprEF>,
+        I2: Into<Self::ExprEF>,
+    {
+        let x = x.into();
+        let y = y.into();
+        assert_eq!(
+            x, y,
+            "values didn't match on air {}, row {}: {} != {}",
+            self.air_name, self.row_index, x, y
+        );
+    }
+}
+
+impl<SC> AirBuilderWithPublicValues for DebugConstraintBuilder<'_, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    type PublicVar = Val<SC>;
+
+    fn public_values(&self) -> &[Self::F] {
+        self.public_values
+    }
+}
+
+impl<SC> PartitionedAirBuilder for DebugConstraintBuilder<'_, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    fn cached_mains(&self) -> &[Self::M] {
+        let mut num_cached_mains = self.partitioned_main.len();
+        if self.has_common_main {
+            num_cached_mains -= 1;
+        }
+        &self.partitioned_main[..num_cached_mains]
+    }
+    fn common_main(&self) -> &Self::M {
+        assert!(self.has_common_main, "AIR doesn't have a common main trace");
+        self.partitioned_main.last().unwrap()
+    }
+}
+
+// No-op implementation
+impl<SC> InteractionBuilder for DebugConstraintBuilder<'_, SC>
+where
+    SC: StarkProtocolConfig,
+{
+    fn push_interaction<E: Into<Self::Expr>>(
+        &mut self,
+        _bus_index: BusIndex,
+        _fields: impl IntoIterator<Item = E>,
+        _count: impl Into<Self::Expr>,
+        _count_weight: u32,
+    ) {
+        // no-op, interactions are debugged elsewhere
+    }
+
+    fn num_interactions(&self) -> usize {
+        0
+    }
+
+    fn all_interactions(&self) -> &[Interaction<Self::Expr>] {
+        &[]
+    }
+}

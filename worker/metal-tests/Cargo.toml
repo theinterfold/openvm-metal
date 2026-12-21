@@ -1,0 +1,29 @@
+[package]
+name = "openvm-metal-tests"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+publish = false
+description = "openvm-metal: GPU-against-CPU tests for the Metal stark-backend fork."
+
+# Its own workspace: the test hooks below must never be unified into the prover's build.
+[workspace]
+resolver = "3"
+
+[dependencies]
+
+[dev-dependencies]
+openvm-metal-common = { path = "../../stark-backend/crates/metal-common" }
+# metal-test-hooks: injected failures for the fallback tests. Only this test crate turns it on.
+# test-utils: the proof fixtures of the end-to-end test.
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["parallel", "metal-test-hooks", "test-utils"] }
+# cpu-backend: the row-major prover, whose RS encoding and WHIR steps run on the GPU.
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["parallel", "cpu-backend"] }
+rand = "0.9"
+# The bench prints the GPU timings the prover logs.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../stark-backend/crates/stark-backend" }
+openvm-codec-derive = { path = "../../stark-backend/crates/stark-backend/codec-derive" }
+openvm-stark-sdk = { path = "../../stark-backend/crates/stark-sdk" }

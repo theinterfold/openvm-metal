@@ -1,0 +1,17 @@
+**/target/
+stark-backend/Cargo.lock
+**/.DS_Store
+**/.env
+**/.env.*
+**/*.rs.bk
+/.idea/
+/.vscode/
+/logs/
+/fixtures/
+/halo2-setup/
+*.pk
+*.srs
+*.vmexe
+*.proof
+*.log
+*.bin

@@ -27,7 +27,8 @@ use openvm_stark_backend::{
     proof::{column_openings_by_rot, BatchConstraintProof, GkrProof},
     prover::{
         error::LogupZerocheckError,
-        fractional_sumcheck_gkr::{fractional_sumcheck, Frac},
+        fractional_sumcheck_gkr::{fractional_sumcheck_input, Frac, GkrInputEvals},
+        metal::{self, LogupTrace},
         poly::{eq_sharp_uni_poly, evals_eq_hypercubes},
         stacked_pcs::StackedLayout,
         sumcheck::sumcheck_round0_deg,
@@ -44,9 +45,13 @@ use p3_field::{
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 use p3_util::log2_strict_usize;
-use tracing::{debug, info_span, instrument};
+use tracing::{debug, info, info_span, instrument};
 
 use crate::backend::CpuBackend;
+
+#[doc(hidden)]
+pub mod fused;
+mod program;
 
 // ============================================================================
 // Batch DFT helpers for row-major sumcheck
@@ -624,6 +629,8 @@ pub(crate) struct RowMajorEvalHelper<'a, SC: StarkProtocolConfig> {
     pub preprocessed_trace: Option<&'a RowMajorMatrix<SC::F>>,
     pub needs_next: bool,
     pub constraint_degree: u8,
+    /// openvm-metal: the compiled DAG of the fused pass; `None` uses the original evaluators.
+    pub(crate) program: Option<program::Program<SC::F>>,
 }
 
 impl<'a, SC: StarkProtocolConfig> RowMajorEvalHelper<'a, SC>
@@ -943,6 +950,23 @@ where
                 let needs_next = pk.vk.params.need_rot;
                 debug_assert_eq!(needs_next, rotation > 0);
                 let symbolic_constraints = SymbolicConstraints::from(&pk.vk.symbolic_constraints);
+                let program = if fused::reference_only() {
+                    None
+                } else {
+                    let widths = preprocessed_trace
+                        .map(|pp| pp.width)
+                        .into_iter()
+                        .chain(trace_ctx.cached_mains.iter().map(|cd| cd.trace.width))
+                        .chain(iter::once(trace_ctx.common_main.width))
+                        .collect_vec();
+                    program::compile(
+                        &pk.vk.symbolic_constraints,
+                        &public_values,
+                        &widths,
+                        preprocessed_trace.is_some(),
+                        needs_next,
+                    )
+                };
                 RowMajorEvalHelper {
                     constraints_dag: &pk.vk.symbolic_constraints.constraints,
                     interactions: symbolic_constraints.interactions,
@@ -950,6 +974,7 @@ where
                     preprocessed_trace,
                     needs_next,
                     constraint_degree: pk.vk.max_constraint_degree,
+                    program,
                 }
             })
             .collect();
@@ -988,7 +1013,219 @@ where
         }
     }
 
+    /// The round-0 polynomials: the fused pass ([`fused`]) for every trace it accepts, the
+    /// original code for the rest. `OPENVM_METAL_CHECK=1` compares all of them with
+    /// [`Self::sumcheck_uni_round0_polys_reference`].
     pub fn sumcheck_uni_round0_polys(
+        &mut self,
+        ctx: &ProvingContext<CpuBackend<SC>>,
+        lambda: SC::EF,
+    ) -> Vec<UnivariatePoly<SC::EF>> {
+        self.round0_setup(lambda);
+        let l_skip = self.l_skip;
+        let per_trace = self
+            .eval_helpers
+            .par_iter()
+            .enumerate()
+            .map(|(trace_idx, helper)| {
+                let trace_ctx = &ctx.per_trace[trace_idx].1;
+                let log_height = log2_strict_usize(trace_ctx.height());
+                let n_lift = log_height.saturating_sub(l_skip);
+                let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
+                let eq_3bs = &self.eq_3b_per_trace[trace_idx];
+                let d = helper.constraint_degree as usize;
+                let parts = helper
+                    .preprocessed_trace
+                    .into_iter()
+                    .chain(trace_ctx.cached_mains.iter().map(|cd| &cd.trace))
+                    .chain(iter::once(&trace_ctx.common_main))
+                    .collect_vec();
+                let fused_polys = helper.program.as_ref().and_then(|prog| {
+                    fused::round0_trace(
+                        prog,
+                        l_skip,
+                        &parts,
+                        eq_xi,
+                        d,
+                        &self.lambda_pows,
+                        eq_3bs,
+                        &self.beta_pows,
+                    )
+                });
+                fused::count_round0(fused_polys.is_some());
+                let (q, [mut numer, denom]) =
+                    fused_polys.unwrap_or_else(|| self.round0_trace_original(ctx, trace_idx));
+                let zerocheck = if d == 0 {
+                    UnivariatePoly::new(vec![])
+                } else {
+                    let sp_0_deg = sumcheck_round0_deg(l_skip, d);
+                    let coeffs = (0..=sp_0_deg)
+                        .map(|i| {
+                            let mut c = -*q.coeffs().get(i).unwrap_or(&SC::EF::ZERO);
+                            if i >= 1 << l_skip {
+                                c += q.coeffs()[i - (1 << l_skip)];
+                            }
+                            c
+                        })
+                        .collect_vec();
+                    debug_assert_eq!(
+                        coeffs.iter().step_by(1 << l_skip).copied().sum::<SC::EF>(),
+                        SC::EF::ZERO,
+                        "Zerocheck sum is not zero for air_id: {}",
+                        ctx.per_trace[trace_idx].0
+                    );
+                    UnivariatePoly::new(coeffs)
+                };
+                if !helper.interactions.is_empty() {
+                    let norm_factor_denom = 1 << l_skip.saturating_sub(log_height);
+                    let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
+                    for p in numer.coeffs_mut() {
+                        *p *= norm_factor;
+                    }
+                }
+                (zerocheck, [numer, denom])
+            })
+            .collect::<Vec<_>>();
+        let mut logups = Vec::with_capacity(2 * per_trace.len());
+        let mut zerochecks = Vec::with_capacity(per_trace.len());
+        for (zerocheck, logup) in per_trace {
+            logups.extend(logup);
+            zerochecks.push(zerocheck);
+        }
+        let polys: Vec<_> = logups.into_iter().chain(zerochecks).collect();
+        if metal::check_enabled() {
+            let reference = self.sumcheck_uni_round0_polys_reference(ctx, lambda);
+            assert_eq!(
+                polys.len(),
+                reference.len(),
+                "logup_zerocheck_round0_check: count"
+            );
+            for (i, (got, want)) in zip(&polys, &reference).enumerate() {
+                assert!(
+                    got.coeffs() == want.coeffs(),
+                    "logup_zerocheck_round0_check: polynomial {i} differs"
+                );
+            }
+            debug!("logup_zerocheck_round0_check: fused matches the original");
+        }
+        polys
+    }
+
+    /// The challenge-dependent tables of round 0 (as the original code computes them).
+    fn round0_setup(&mut self, lambda: SC::EF) {
+        let n_logup = self.n_logup;
+        let l_skip = self.l_skip;
+        let xi = &self.xi;
+        self.lambda_pows = lambda.powers().take(self.max_num_constraints).collect_vec();
+
+        self.eq_3b_per_trace = self
+            .eval_helpers
+            .par_iter()
+            .zip(&self.n_per_trace)
+            .enumerate()
+            .map(|(trace_idx, (helper, &n))| {
+                let n_lift = n.max(0) as usize;
+                if helper.interactions.is_empty() {
+                    return vec![];
+                }
+                let mut b_vec = vec![SC::F::ZERO; n_logup - n_lift];
+                (0..helper.interactions.len())
+                    .map(|i| {
+                        let stacked_idx =
+                            self.interactions_layout.get(trace_idx, i).unwrap().row_idx;
+                        debug_assert!(stacked_idx.trailing_zeros() as usize >= n_lift + l_skip);
+                        let mut b_int = stacked_idx >> (l_skip + n_lift);
+                        for b in &mut b_vec {
+                            *b = SC::F::from_bool(b_int & 1 == 1);
+                            b_int >>= 1;
+                        }
+                        eval_eq_mle(&xi[l_skip + n_lift..l_skip + n_logup], &b_vec)
+                    })
+                    .collect_vec()
+            })
+            .collect::<Vec<_>>();
+
+        self.eq_xi_per_trace = self
+            .n_per_trace
+            .par_iter()
+            .map(|&n| {
+                let n_lift = n.max(0) as usize;
+                evals_eq_hypercubes(n_lift, xi[l_skip..l_skip + n_lift].iter().rev())
+            })
+            .collect();
+
+        self.sels_per_trace_base = self
+            .n_per_trace
+            .iter()
+            .map(|&n| {
+                let log_height = l_skip.checked_add_signed(n).unwrap();
+                let height = 1 << log_height;
+                let lifted_height = height.max(1 << l_skip);
+                // Row-major: each row is [is_first, is_transition, is_last]
+                let mut vals = SC::F::zero_vec(3 * lifted_height);
+                for i in 0..lifted_height {
+                    let row_in_period = i % height;
+                    vals[i * 3] = SC::F::from_bool(row_in_period == 0); // is_first
+                    vals[i * 3 + 1] = SC::F::from_bool(row_in_period != height - 1); // is_transition
+                    vals[i * 3 + 2] = SC::F::from_bool(row_in_period == height - 1);
+                    // is_last
+                }
+                RowMajorMatrix::new(vals, 3)
+            })
+            .collect_vec();
+    }
+
+    /// One trace's round-0 sums by the original code, before the zerocheck post-processing and
+    /// the numerator's normalization: `(q, [numer, denom])`.
+    fn round0_trace_original(
+        &self,
+        ctx: &ProvingContext<CpuBackend<SC>>,
+        trace_idx: usize,
+    ) -> (UnivariatePoly<SC::EF>, [UnivariatePoly<SC::EF>; 2]) {
+        let l_skip = self.l_skip;
+        let helper = &self.eval_helpers[trace_idx];
+        let trace_ctx = &ctx.per_trace[trace_idx].1;
+        let n_lift = log2_strict_usize(trace_ctx.height()).saturating_sub(l_skip);
+        let rm_mats = helper.view_mats_rowmaj(trace_ctx);
+        let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
+        let sels_cm = &self.sels_per_trace_base[trace_idx];
+        let constraint_deg = helper.constraint_degree as usize;
+        let q = if constraint_deg == 0 {
+            UnivariatePoly::new(vec![])
+        } else {
+            sumcheck_uni_round0_zerocheck_packed::<SC>(
+                l_skip,
+                n_lift,
+                constraint_deg - 1,
+                &rm_mats,
+                sels_cm,
+                helper,
+                eq_xi,
+                &self.lambda_pows,
+            )
+        };
+        if helper.interactions.is_empty() {
+            return (q, [(); 2].map(|_| UnivariatePoly::new(vec![])));
+        }
+        let eq_3bs = &self.eq_3b_per_trace[trace_idx];
+        let [numer, denom] = sumcheck_uni_round0_batch::<SC::F, SC::EF, _, 2>(
+            l_skip,
+            n_lift,
+            constraint_deg,
+            &rm_mats,
+            sels_cm,
+            |_z, x, row_parts| {
+                let eq = eq_xi[x];
+                let [numer, denom] = helper.acc_interactions(row_parts, &self.beta_pows, eq_3bs);
+                [eq * numer, eq * denom]
+            },
+        );
+        (q, [numer, denom])
+    }
+
+    /// The original round-0 code, kept for `OPENVM_METAL_CHECK=1` and as the reference of the
+    /// fused pass.
+    pub fn sumcheck_uni_round0_polys_reference(
         &mut self,
         ctx: &ProvingContext<CpuBackend<SC>>,
         lambda: SC::EF,
@@ -1175,8 +1412,163 @@ where
         });
     }
 
-    /// After PLE folding, operates on small RowMajorMatrix<EF> via RM sumcheck.
+    /// The MLE-round evaluations: the fused pass ([`fused`]) for every trace it accepts, the
+    /// original code for the rest. `OPENVM_METAL_CHECK=1` compares them, and the tail values,
+    /// with [`Self::sumcheck_polys_eval_reference`].
     pub fn sumcheck_polys_eval(&mut self, round: usize, r_prev: SC::EF) -> Vec<Vec<SC::EF>> {
+        let check = metal::check_enabled().then(|| {
+            let tilde = (
+                self.zerocheck_tilde_evals.clone(),
+                self.logup_tilde_evals.clone(),
+            );
+            let reference = self.sumcheck_polys_eval_reference(round, r_prev);
+            let after = (
+                take(&mut self.zerocheck_tilde_evals),
+                take(&mut self.logup_tilde_evals),
+            );
+            (self.zerocheck_tilde_evals, self.logup_tilde_evals) = tilde;
+            (reference, after)
+        });
+        let sp_deg = self.constraint_degree;
+        let eq_r_acc = self.eq_ns.last().copied();
+        let eq_sharp_r_acc = self.eq_sharp_ns.last().copied();
+        let lambda_pows = &self.lambda_pows;
+        let beta_pows = &self.beta_pows;
+        let per_trace = izip!(
+            &self.eval_helpers,
+            &mut self.zerocheck_tilde_evals,
+            &mut self.logup_tilde_evals,
+            &self.n_per_trace,
+            &self.mat_evals_per_trace,
+            &self.sels_per_trace,
+            &self.eq_xi_per_trace,
+            &self.eq_3b_per_trace
+        )
+        .collect_vec()
+        .into_par_iter()
+        .map(
+            |(helper, zc_tilde, logup_tilde, &n, mats, sels, eq_xi_tree, eq_3bs)| {
+                let n_lift = n.max(0) as usize;
+                let has_logup = !helper.interactions.is_empty();
+                let norm_factor_denom = 1 << (-n).max(0);
+                let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
+                if round > n_lift {
+                    if round == n_lift + 1 {
+                        // Height is 1 — extract single row as Vec
+                        let parts: Vec<Vec<SC::EF>> = iter::once(sels)
+                            .chain(mats.iter())
+                            .map(|mat| mat.values.to_vec())
+                            .collect();
+                        *zc_tilde = eq_r_acc.unwrap() * helper.acc_constraints(&parts, lambda_pows);
+                        if has_logup {
+                            *logup_tilde = helper
+                                .acc_interactions(&parts, beta_pows, eq_3bs)
+                                .map(|x| eq_sharp_r_acc.unwrap() * x);
+                            logup_tilde[0] *= norm_factor;
+                        }
+                    } else {
+                        *zc_tilde *= r_prev;
+                        if has_logup {
+                            for x in logup_tilde.iter_mut() {
+                                *x *= r_prev;
+                            }
+                        }
+                    }
+                    let logup = if has_logup {
+                        logup_tilde.map(|tilde_eval| vec![tilde_eval])
+                    } else {
+                        [vec![SC::EF::ZERO; sp_deg], vec![SC::EF::ZERO; sp_deg]]
+                    };
+                    return (vec![*zc_tilde], logup);
+                }
+                let log_num_y = n_lift - round;
+                let num_y = 1 << log_num_y;
+                let eq_xi = &eq_xi_tree[num_y - 1..];
+                let mat_refs = mats.iter().collect_vec();
+                let fused_evals = helper.program.as_ref().and_then(|prog| {
+                    fused::mle_trace(
+                        prog,
+                        &mat_refs,
+                        sels,
+                        helper.needs_next,
+                        eq_xi,
+                        num_y,
+                        sp_deg,
+                        lambda_pows,
+                        eq_3bs,
+                        beta_pows,
+                    )
+                });
+                fused::count_mle(fused_evals.is_some());
+                let (zc, [mut numer, denom]) = match fused_evals {
+                    Some([zc, numer, denom]) => (zc, [numer, denom]),
+                    None => {
+                        let parts_vec: Vec<&RowMajorMatrix<SC::EF>> =
+                            iter::once(sels).chain(mats.iter()).collect();
+                        let [zc] = crate::row_major_ops::sumcheck_round_poly_evals_rm(
+                            log_num_y + 1,
+                            sp_deg,
+                            &parts_vec,
+                            |_x, y, row_parts| {
+                                let eq = eq_xi[y];
+                                [eq * helper.acc_constraints(row_parts, lambda_pows)]
+                            },
+                        );
+                        let logup = if has_logup {
+                            crate::row_major_ops::sumcheck_round_poly_evals_rm(
+                                log_num_y + 1,
+                                sp_deg,
+                                &parts_vec,
+                                |_x, y, row_parts| {
+                                    let eq = eq_xi[y];
+                                    helper
+                                        .acc_interactions(row_parts, beta_pows, eq_3bs)
+                                        .map(|eval| eq * eval)
+                                },
+                            )
+                        } else {
+                            [vec![], vec![]]
+                        };
+                        (zc, logup)
+                    }
+                };
+                if !has_logup {
+                    return (zc, [vec![SC::EF::ZERO; sp_deg], vec![SC::EF::ZERO; sp_deg]]);
+                }
+                for p in &mut numer {
+                    *p *= norm_factor;
+                }
+                (zc, [numer, denom])
+            },
+        )
+        .collect::<Vec<_>>();
+        let mut logups = Vec::with_capacity(2 * per_trace.len());
+        let mut zerochecks = Vec::with_capacity(per_trace.len());
+        for (zc, logup) in per_trace {
+            logups.extend(logup);
+            zerochecks.push(zc);
+        }
+        let evals: Vec<Vec<SC::EF>> = logups.into_iter().chain(zerochecks).collect();
+        if let Some((reference, (zc_tilde, logup_tilde))) = check {
+            assert!(
+                evals == reference,
+                "logup_zerocheck_mle_check: round {round} evaluations differ"
+            );
+            assert!(
+                self.zerocheck_tilde_evals == zc_tilde && self.logup_tilde_evals == logup_tilde,
+                "logup_zerocheck_mle_check: round {round} tail values differ"
+            );
+        }
+        evals
+    }
+
+    /// The original MLE-round code, kept for `OPENVM_METAL_CHECK=1` and as the reference of the
+    /// fused pass.
+    pub fn sumcheck_polys_eval_reference(
+        &mut self,
+        round: usize,
+        r_prev: SC::EF,
+    ) -> Vec<Vec<SC::EF>> {
         let sp_deg = self.constraint_degree;
         let sp_zerocheck_evals: Vec<Vec<SC::EF>> = izip!(
             &self.eval_helpers,
@@ -1288,12 +1680,31 @@ where
     }
 
     pub fn fold_mle_evals(&mut self, round: usize, r_round: SC::EF) {
+        // openvm-metal: `OPENVM_METAL_CHECK=1` compares every fold with the original one,
+        // computed per trace just before its fold (no copy of the whole state).
+        let check = metal::check_enabled();
+        let fold = |mats: Vec<RowMajorMatrix<SC::EF>>, what: &str| {
+            let want = check.then(|| {
+                mats.iter()
+                    .map(|m| crate::row_major_ops::fold_mle_evals_rm_reference(m, r_round))
+                    .collect_vec()
+            });
+            let got = crate::row_major_ops::batch_fold_mle_evals_rm(mats, r_round);
+            if let Some(want) = want {
+                for (g, w) in zip(&got, want) {
+                    assert!(
+                        g.width == w.width && g.values == w.values,
+                        "fold_mle_check: round {round} {what} fold differs"
+                    );
+                }
+            }
+            got
+        };
         self.mat_evals_per_trace = take(&mut self.mat_evals_per_trace)
-            .into_iter()
-            .map(|mats| crate::row_major_ops::batch_fold_mle_evals_rm(mats, r_round))
-            .collect_vec();
-        self.sels_per_trace =
-            crate::row_major_ops::batch_fold_mle_evals_rm(take(&mut self.sels_per_trace), r_round);
+            .into_par_iter()
+            .map(|mats| fold(mats, "trace"))
+            .collect::<Vec<_>>();
+        self.sels_per_trace = fold(take(&mut self.sels_per_trace), "selector");
         self.eq_xi_per_trace.par_iter_mut().for_each(|eq| {
             if eq.len() > 1 {
                 eq.truncate(eq.len() / 2);
@@ -1339,6 +1750,124 @@ where
         }
         column_openings
     }
+}
+
+// ============================================================================
+// openvm-metal: GKR input
+// ============================================================================
+
+/// Each row's `(count, denominator without alpha)` for every interaction of one trace: what the
+/// CPU input build below evaluates.
+fn interaction_rows<SC: StarkProtocolConfig>(
+    prover: &LogupZerocheckRowMajor<'_, SC>,
+    ctx: &ProvingContext<CpuBackend<SC>>,
+    trace_idx: usize,
+) -> Vec<Vec<(SC::F, SC::EF)>>
+where
+    SC::F: TwoAdicField,
+    SC::EF: TwoAdicField + ExtensionField<SC::F>,
+    CpuBackend<SC>: ProverBackend<Val = SC::F, Matrix = RowMajorMatrix<SC::F>>,
+{
+    let helper = &prover.eval_helpers[trace_idx];
+    let trace_ctx = &ctx.per_trace[trace_idx].1;
+    let mats = helper.view_mats_rowmaj(trace_ctx);
+    let height = MatrixDimensions::height(&trace_ctx.common_main);
+    (0..height)
+        .into_par_iter()
+        .map(|i| {
+            let row_parts = RowMajorEvalHelper::<SC>::build_row_parts(&mats, i, height);
+            helper.eval_interactions(&row_parts, &prover.beta_pows)
+        })
+        .collect()
+}
+
+/// openvm-metal: the GKR input with large traces evaluated on the GPU, written straight into the
+/// pooled GKR input (see `prover::metal::logup_gkr_input`). The other traces are evaluated here,
+/// as the CPU build does. `None`: build the input on the CPU.
+fn metal_gkr_input<SC: StarkProtocolConfig>(
+    prover: &LogupZerocheckRowMajor<'_, SC>,
+    mpk: &DeviceMultiStarkProvingKey<CpuBackend<SC>>,
+    ctx: &ProvingContext<CpuBackend<SC>>,
+    len: usize,
+    alpha: SC::EF,
+) -> Option<GkrInputEvals<SC::EF>>
+where
+    SC::F: TwoAdicField,
+    SC::EF: TwoAdicField + ExtensionField<SC::F>,
+    CpuBackend<SC>: ProverBackend<Val = SC::F, Matrix = RowMajorMatrix<SC::F>>,
+{
+    let traces: Vec<LogupTrace<'_, SC::F>> = zip(&ctx.per_trace, &prover.eval_helpers)
+        .map(|((air_idx, trace_ctx), helper)| LogupTrace {
+            dag: &mpk.per_air[*air_idx].vk.symbolic_constraints,
+            main: &trace_ctx.common_main.values,
+            width: trace_ctx.common_main.width,
+            height: MatrixDimensions::height(&trace_ctx.common_main),
+            gpu_eligible: trace_ctx.cached_mains.is_empty() && !helper.has_preprocessed(),
+        })
+        .collect();
+    let cpu_rows = |trace_idx: usize| interaction_rows(prover, ctx, trace_idx);
+    let evals = metal::logup_gkr_input(
+        len,
+        &traces,
+        &prover.interactions_layout,
+        &prover.beta_pows,
+        alpha,
+        &cpu_rows,
+    )?;
+    if metal::check_enabled() {
+        check_gkr_input(prover, ctx, &evals, alpha);
+    }
+    Some(evals)
+}
+
+/// `OPENVM_METAL_CHECK=1`: compares every fraction of a GPU-built input with the CPU evaluation,
+/// trace by trace, and the padding with `(0, alpha)`. Panics at the first difference.
+fn check_gkr_input<SC: StarkProtocolConfig>(
+    prover: &LogupZerocheckRowMajor<'_, SC>,
+    ctx: &ProvingContext<CpuBackend<SC>>,
+    evals: &[Frac<SC::EF>],
+    alpha: SC::EF,
+) where
+    SC::F: TwoAdicField,
+    SC::EF: TwoAdicField + ExtensionField<SC::F>,
+    CpuBackend<SC>: ProverBackend<Val = SC::F, Matrix = RowMajorMatrix<SC::F>>,
+{
+    let _span = info_span!("gkr_input_metal_check").entered();
+    let layout = &prover.interactions_layout;
+    let mut end = 0;
+    for trace_idx in 0..ctx.per_trace.len() {
+        let slices = layout
+            .sorted_cols
+            .iter()
+            .filter(|(t, _, _)| *t == trace_idx)
+            .collect_vec();
+        if slices.is_empty() {
+            continue;
+        }
+        let rows = interaction_rows(prover, ctx, trace_idx);
+        let height = rows.len();
+        for &&(_, i, s) in &slices {
+            let slice_len = s.len(layout.l_skip());
+            let norm_factor = SC::F::from_usize(slice_len / height).inverse();
+            (0..slice_len).into_par_iter().for_each(|k| {
+                let (numer, denom) = rows[k % height][i];
+                let got = evals[s.row_idx + k];
+                let p: SC::EF = (numer * norm_factor).into();
+                assert!(
+                    got.p == p && got.q == denom + alpha,
+                    "gkr_input_metal_check: trace {trace_idx} interaction {i} fraction {k} differs"
+                );
+            });
+            end = max(end, s.row_idx + slice_len);
+        }
+    }
+    assert!(
+        evals[end..]
+            .par_iter()
+            .all(|f| f.p == SC::EF::ZERO && f.q == alpha),
+        "gkr_input_metal_check: padding differs"
+    );
+    info!(len = evals.len(), "gkr_input_metal_check: Metal matches CPU");
 }
 
 // ============================================================================
@@ -1398,9 +1927,14 @@ where
     // GKR: compute logup input layer using row-major access
     let has_interactions = !prover.interactions_layout.sorted_cols.is_empty();
     let gkr_input_evals = if !has_interactions {
-        vec![]
+        GkrInputEvals::zeroed(0)
+    } else if let Some(evals) =
+        metal_gkr_input(&prover, mpk, ctx, 1 << (l_skip + n_logup), alpha_logup)
+    {
+        evals
     } else {
         // Per trace: row-major interaction evaluations using contiguous row access
+        let eval_span = info_span!("gkr_input_eval_interactions").entered();
         let unstacked_interaction_evals = prover
             .eval_helpers
             .par_iter()
@@ -1419,7 +1953,11 @@ where
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let mut evals = vec![Frac::default(); 1 << (l_skip + n_logup)];
+        drop(eval_span);
+        let alloc_span = info_span!("gkr_input_alloc", log_n = l_skip + n_logup).entered();
+        let mut evals = GkrInputEvals::<SC::EF>::zeroed(1 << (l_skip + n_logup));
+        drop(alloc_span);
+        let fill_span = info_span!("gkr_input_fill").entered();
         for (trace_idx, interaction_idx, s) in
             prover.interactions_layout.sorted_cols.iter().copied()
         {
@@ -1444,11 +1982,13 @@ where
                 });
         }
         evals.par_iter_mut().for_each(|frac| frac.q += alpha_logup);
+        drop(fill_span);
         evals
     };
 
     let (frac_sum_proof, mut xi) =
-        fractional_sumcheck::<SC, _>(transcript, &gkr_input_evals, true)?;
+        fractional_sumcheck_input::<SC, _>(transcript, &gkr_input_evals, true)?;
+    drop(gkr_input_evals);
 
     let n_global = max(n_max, n_logup);
     debug!(%n_global);
@@ -1464,7 +2004,9 @@ where
     let lambda = transcript.sample_ext();
     debug!(%lambda);
 
+    let round0_span = info_span!("zerocheck_round0_polys").entered();
     let sp_0_polys = prover.sumcheck_uni_round0_polys(ctx, lambda);
+    drop(round0_span);
     let sp_0_deg = sumcheck_round0_deg(l_skip, constraint_degree);
     let s_deg = constraint_degree + 1;
     let s_0_deg = sumcheck_round0_deg(l_skip, s_deg);

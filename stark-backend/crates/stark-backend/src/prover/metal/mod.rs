@@ -1,0 +1,418 @@
+//! openvm-metal: GPU entry points for the CPU backend, and the counters and switches around them.
+//!
+//! The GPU code builds only with the `metal` feature on macOS. Everywhere else these functions
+//! return `None` and the CPU code runs.
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod gkr_input;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod merkle;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod ntt;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod whir;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// True when this build has the `metal-test-hooks` feature (injected failures and the
+/// `OPENVM_METAL_FAULT` proof corruption). A prover that makes real proofs must refuse to run then.
+pub const TEST_HOOKS: bool = cfg!(feature = "metal-test-hooks");
+
+/// A codeword (row-major values) and its Merkle digest layers, from the query-stride layer up,
+/// as the CPU backend's tree holds them.
+pub type Committed<F, V> = (Vec<V>, Vec<Vec<[F; 8]>>);
+
+/// How often each GPU path ran, and how often a Metal failure sent it back to the CPU code.
+/// Inputs that are simply not for the GPU (too small, other fields) count as neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalStats {
+    pub gkr_gpu: u64,
+    pub gkr_fallback: u64,
+    /// Traces whose LogUp GKR input fractions the GPU wrote, and Metal failures there (each
+    /// sends one trace, or the padding, back to the CPU).
+    pub gkr_input_gpu: u64,
+    pub gkr_input_fallback: u64,
+    pub merkle_gpu: u64,
+    pub merkle_fallback: u64,
+    /// RS encodings and WHIR `g` codewords (each with its Merkle tree, also counted in
+    /// `merkle_gpu`).
+    pub ntt_gpu: u64,
+    pub ntt_fallback: u64,
+    /// WHIR batched MLE conversions and `w_evals` accumulations.
+    pub whir_gpu: u64,
+    pub whir_fallback: u64,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static GKR_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static GKR_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static GKR_INPUT_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static GKR_INPUT_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static MERKLE_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static MERKLE_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static NTT_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static NTT_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static WHIR_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static WHIR_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// The counters since the process started; all zero without Metal.
+pub fn stats() -> MetalStats {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        MetalStats {
+            gkr_gpu: GKR_GPU.load(Relaxed),
+            gkr_fallback: GKR_FALLBACK.load(Relaxed),
+            gkr_input_gpu: GKR_INPUT_GPU.load(Relaxed),
+            gkr_input_fallback: GKR_INPUT_FALLBACK.load(Relaxed),
+            merkle_gpu: MERKLE_GPU.load(Relaxed),
+            merkle_fallback: MERKLE_FALLBACK.load(Relaxed),
+            ntt_gpu: NTT_GPU.load(Relaxed),
+            ntt_fallback: NTT_FALLBACK.load(Relaxed),
+            whir_gpu: WHIR_GPU.load(Relaxed),
+            whir_fallback: WHIR_FALLBACK.load(Relaxed),
+        }
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        MetalStats::default()
+    }
+}
+
+/// The GPU path a failure belongs to, for [`MetalStats`].
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Path {
+    Gkr,
+    GkrInput,
+    Merkle,
+    Ntt,
+    Whir,
+}
+
+/// Records a Metal failure of `what` on `path`; the caller then runs the CPU code.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn fallback(path: Path, what: &str, error: &dyn std::fmt::Display) {
+    tracing::warn!("openvm-metal: {what} failed on the GPU, using the CPU: {error}");
+    let counter = match path {
+        Path::Gkr => &GKR_FALLBACK,
+        Path::GkrInput => &GKR_INPUT_FALLBACK,
+        Path::Merkle => &MERKLE_FALLBACK,
+        Path::Ntt => &NTT_FALLBACK,
+        Path::Whir => &WHIR_FALLBACK,
+    };
+    counter.fetch_add(1, Relaxed);
+}
+
+/// The Montgomery word of a BabyBear value.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn word(x: p3_baby_bear::BabyBear) -> u32 {
+    // SAFETY: BabyBear is a repr(transparent) Montgomery u32.
+    unsafe { std::mem::transmute::<p3_baby_bear::BabyBear, u32>(x) }
+}
+
+/// Places where tests can make a Metal step fail (feature `metal-test-hooks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FailPoint {
+    None = 0,
+    /// GKR buffer setup, before the transcript is touched.
+    GkrSetup = 1,
+    /// The middle of a GPU GKR layer, after challenges were sampled.
+    GkrMidway = 2,
+    /// A GPU Merkle tree.
+    Merkle = 3,
+    /// The pooled GKR input buffer.
+    GkrInput = 4,
+    /// An RS encoding or WHIR `g` codeword (before any output is written).
+    Ntt = 5,
+    /// The WHIR batched MLE conversion.
+    WhirMle = 6,
+    /// The WHIR `w_evals` accumulation, after the GPU work and before `w_evals` is written.
+    WhirW = 7,
+    /// Each trace's (and the padding's) part of the LogUp GKR input, after the GPU wrote it.
+    GkrInputTrace = 8,
+    /// Not a failure: changes one GPU-written fraction of the LogUp GKR input, as a negative
+    /// control for `OPENVM_METAL_CHECK=1`.
+    GkrInputCorrupt = 9,
+}
+
+/// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn injected_failure(point: FailPoint) -> Result<(), openvm_metal_common::MetalError> {
+    #[cfg(feature = "metal-test-hooks")]
+    if test_hooks::FAIL.load(std::sync::atomic::Ordering::Relaxed) == point as u8 {
+        return Err(openvm_metal_common::MetalError(format!(
+            "injected test failure at {point:?}"
+        )));
+    }
+    let _ = point;
+    Ok(())
+}
+
+/// Test-only switches. Never enable `metal-test-hooks` in a prover that makes real proofs.
+#[cfg(feature = "metal-test-hooks")]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    use super::FailPoint;
+
+    pub(super) static FAIL: AtomicU8 = AtomicU8::new(FailPoint::None as u8);
+
+    /// Makes every later Metal step at `point` fail until reset with `FailPoint::None`.
+    pub fn set_fail_point(point: FailPoint) {
+        FAIL.store(point as u8, Relaxed);
+    }
+
+    /// `OPENVM_METAL_FAULT=1` (exactly): corrupt each GPU GKR proof, as a negative control for
+    /// `OPENVM_VERIFY_EACH=1`.
+    pub fn fault_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("OPENVM_METAL_FAULT").is_some_and(|v| v == "1"))
+    }
+
+    /// The GKR input compiler on one row, without the GPU: `(p, q)` of every interaction of `dag`
+    /// as the `logup_input` kernel computes them for a trace of `width` columns that is not
+    /// lifted. `Err`: the reason such a trace stays on the CPU.
+    #[cfg(target_os = "macos")]
+    pub fn logup_compiled_row<F, EF>(
+        dag: &crate::air_builders::symbolic::SymbolicConstraintsDag<F>,
+        width: usize,
+        beta_pows: &[EF],
+        alpha: EF,
+        row: &[F],
+    ) -> Result<Vec<(F, EF)>, &'static str>
+    where
+        F: p3_field::Field,
+        EF: p3_field::ExtensionField<F>,
+    {
+        assert_eq!(row.len(), width);
+        let program = super::gkr_input::compile(
+            &dag.constraints.nodes,
+            &dag.interactions,
+            0..dag.interactions.len(),
+            width,
+            beta_pows,
+            alpha,
+        )?;
+        Ok(super::gkr_input::eval_row(&program, row))
+    }
+}
+
+/// Whether large GKR inputs over `EF` run on the GPU in this process. The memory model uses it.
+pub fn gkr_on_gpu<EF: 'static>() -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        crate::prover::logup_zerocheck::metal_gkr::available::<EF>()
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// One trace of a LogUp GKR input, for [`logup_gkr_input`].
+pub struct LogupTrace<'a, F> {
+    /// The AIR's `vk.symbolic_constraints`: its interactions and the nodes they index.
+    pub dag: &'a crate::air_builders::symbolic::SymbolicConstraintsDag<F>,
+    /// The common main trace, row-major: `height` rows of `width` values.
+    pub main: &'a [F],
+    pub width: usize,
+    pub height: usize,
+    /// The trace has no cached main and no preprocessed trace, so `Entry::Main { part_index: 0 }`
+    /// is its common main. Only such traces may run on the GPU.
+    pub gpu_eligible: bool,
+}
+
+/// The LogUp GKR input of `len` fractions with large eligible traces evaluated on the GPU.
+///
+/// `layout.sorted_cols` places interaction `i` of trace `t` at a slice of the input. Fraction
+/// `k` of that slice is `(count(r) / (slice_len / height), alpha + beta^m (bus + 1) +
+/// sum_j beta^j msg_j(r))` with `r = k mod height`; every other fraction is `(0, alpha)`. These are
+/// the CPU backend's values, bit for bit. `cpu_rows(t)` must return, per row of trace `t`, each
+/// interaction's `(count, denominator without alpha)` as the CPU backend evaluates them; it is
+/// called for every trace the GPU does not take.
+///
+/// `None`: Metal is off, the GKR of this size runs on the CPU, or the pooled input could not be
+/// had. Nothing was written; the caller builds the input itself.
+pub fn logup_gkr_input<F, EF>(
+    len: usize,
+    traces: &[LogupTrace<'_, F>],
+    layout: &crate::prover::stacked_pcs::StackedLayout,
+    beta_pows: &[EF],
+    alpha: EF,
+    cpu_rows: &(dyn Fn(usize) -> Vec<Vec<(F, EF)>> + Sync),
+) -> Option<crate::prover::fractional_sumcheck_gkr::GkrInputEvals<EF>>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        gkr_input::logup_gkr_input(len, traces, layout, beta_pows, alpha, cpu_rows)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (len, traces, layout, beta_pows, alpha, cpu_rows);
+        None
+    }
+}
+
+/// Whether large Merkle trees over `F` values with `Digest` digests are built on the GPU in this
+/// process. The memory model uses it.
+pub fn merkle_on_gpu<F: 'static, Digest: 'static>() -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        merkle::available::<F, Digest>()
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Poseidon2 Merkle layers over `height` rows of `width` BabyBear values (row-major `vals`), as
+/// the CPU backend's `build_digest_layers` returns them: the layer after the `rows_per_query`
+/// strided compressions first, the root layer last. `None`: run the CPU code.
+pub fn merkle_layers<F: Copy + Send + Sync + 'static>(
+    vals: &[F],
+    width: usize,
+    height: usize,
+    rows_per_query: usize,
+) -> Option<Vec<Vec<[F; 8]>>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        merkle::merkle_layers(vals, width, height, rows_per_query)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (vals, width, height, rows_per_query);
+        None
+    }
+}
+
+/// Whether large RS encodings and WHIR codewords over `F` / `EF` run on the GPU in this process.
+/// The memory model uses it.
+pub fn ntt_on_gpu<F: 'static, EF: 'static>() -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        ntt::available::<F, EF>()
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// The trace commit's RS encoding and Merkle tree on the GPU: `evals` is the column-major
+/// `height x width` stacked matrix of PLE evaluations (the input of
+/// `stacked_pcs::rs_code_matrix`). Returns the row-major codeword of height
+/// `height << log_blowup` and the Merkle layers as [`merkle_layers`] returns them.
+/// `None`: run the CPU code. `evals` is only read.
+pub fn rs_commit<F: Copy + Send + Sync + 'static>(
+    evals: &[F],
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    log_blowup: usize,
+    rows_per_query: usize,
+) -> Option<Committed<F, F>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        ntt::rs_commit(evals, height, width, l_skip, log_blowup, rows_per_query)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (evals, height, width, l_skip, log_blowup, rows_per_query);
+        None
+    }
+}
+
+/// WHIR's `g` codeword on the GPU: the natural-order DFT of `coeffs` zero-padded to
+/// `2^log_rows` values, over `two_adic_generator(log_rows)`, and its Merkle tree with one
+/// extension value (4 base values) per row. `None`: run the CPU code.
+pub fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+    coeffs: &[EF],
+    log_rows: usize,
+    rows_per_query: usize,
+) -> Option<Committed<F, EF>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        ntt::ef4_codeword(coeffs, log_rows, rows_per_query)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (coeffs, log_rows, rows_per_query);
+        None
+    }
+}
+
+/// WHIR's batched MLE on the GPU: `sum_j mu_powers[j] * mle_j`, where `mle_j` is
+/// `Mle::coeffs_to_evals_inplace(eval_to_coeff_rs_message(l_skip, column_j))` and the columns run
+/// over `mats` in order. `None`: run the CPU code. The matrices are only read.
+pub fn whir_batched_mle<F, EF>(
+    mats: &[&crate::prover::ColMajorMatrix<F>],
+    mu_powers: &[EF],
+    l_skip: usize,
+) -> Option<Vec<EF>>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        whir::batched_mle(mats, mu_powers, l_skip)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (mats, mu_powers, l_skip);
+        None
+    }
+}
+
+/// WHIR's `w_evals` update on the GPU: `w[i] += gamma * eq(z0, i) + sum_q gamma^(q + 2) *
+/// eq(zs[q], i)`, with `eq(z, i) = prod_j (bit j of i ? z^(2^j) : 1 - z^(2^j))`. `w` changes only
+/// when this returns `Some`.
+pub fn whir_w_accumulate<F, EF>(w: &mut [EF], z0: EF, gamma: EF, zs: &[F]) -> Option<()>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        whir::w_accumulate(w, z0, gamma, zs)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (w, z0, gamma, zs);
+        None
+    }
+}
+
+/// Test hook: permutes each state with the GPU Poseidon2. `None` when Metal is off.
+pub fn poseidon2_permute<F: Copy + Send + Sync + 'static>(states: &mut [[F; 16]]) -> Option<()> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        merkle::permute(states)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = states;
+        None
+    }
+}
+
+/// `OPENVM_METAL_CHECK=1`: callers rerun the CPU code and compare (slow; for testing).
+pub fn check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OPENVM_METAL_CHECK").is_some_and(|v| v != "0"))
+}

@@ -42,6 +42,8 @@ num-bigint = { workspace = true, optional = true }
 rustc-hash.workspace = true
 serde_json.workspace = true
 metrics = { workspace = true, optional = true }
+openvm-metal-common = { workspace = true, optional = true }
+p3-baby-bear = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
@@ -65,5 +67,9 @@ jemalloc-prof = ["jemalloc", "tikv-jemallocator?/profiling"]
 metrics = ["dep:metrics"]
 multi-field-transcript = ["dep:num-bigint"]
 test-utils = []
+# openvm-metal: run selected prover loops on the Apple GPU (same field values as the CPU code).
+metal = ["dep:openvm-metal-common", "dep:p3-baby-bear"]
+# openvm-metal tests only: injected Metal failures and OPENVM_METAL_FAULT. Never in a real prover.
+metal-test-hooks = ["metal"]
 lean = ["openvm-codec-derive/lean"] # feature for Lean constraint codegen
 soundness-bchks25-optimized = [] # use brute force optimized parameters for [BCHKS25] proximity gaps security

@@ -69,12 +69,24 @@ where
         let cache_stacked_matrix = false;
         let cache_rs_code_matrix = true;
         let zerocheck_save_memory = self.config().params().log_blowup == 1;
-        ProvingMemoryConfig::from_protocol_config(
+        let mut config = ProvingMemoryConfig::from_protocol_config(
             self.config(),
             cache_stacked_matrix,
             cache_rs_code_matrix,
             zerocheck_save_memory,
-        )
+        );
+        // openvm-metal: engines that override this method (CUDA) keep their own model.
+        config.metal_gkr =
+            crate::prover::metal::gkr_on_gpu::<<Self::SC as StarkProtocolConfig>::EF>();
+        config.metal_merkle = crate::prover::metal::merkle_on_gpu::<
+            <Self::SC as StarkProtocolConfig>::F,
+            <Self::SC as StarkProtocolConfig>::Digest,
+        >();
+        config.metal_ntt = crate::prover::metal::ntt_on_gpu::<
+            <Self::SC as StarkProtocolConfig>::F,
+            <Self::SC as StarkProtocolConfig>::EF,
+        >();
+        config
     }
 
     fn device(&self) -> &Self::PD;

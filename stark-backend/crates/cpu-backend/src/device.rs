@@ -57,6 +57,10 @@ where
     fn device_ctx(&self) -> &() {
         &()
     }
+
+    fn protocol_config(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.config)
+    }
 }
 
 impl<SC: StarkProtocolConfig> TraceCommitter<CpuBackend<SC>> for CpuDevice<SC>

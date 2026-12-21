@@ -17,6 +17,7 @@ members = [
     "crates/cuda-common",
     "crates/cuda-builder",
     "crates/cuda-backend",
+    "crates/metal-common",
     "benchmarks/fields",
     "benchmarks/synthetic",
 ]
@@ -75,6 +76,7 @@ openvm-cuda-builder = { path = "crates/cuda-builder", version = "2.0.1", default
 openvm-cuda-common = { path = "crates/cuda-common", version = "2.0.1", default-features = false }
 openvm-cuda-backend = { path = "crates/cuda-backend", version = "2.0.1", default-features = false }
 openvm-backend-tests = { path = "crates/backend-tests", version = "2.0.1", default-features = false }
+openvm-metal-common = { path = "crates/metal-common", version = "2.0.1", default-features = false }
 
 # Plonky3 - we pin the exact version since this dependency is security critical
 p3-air = { version = "=0.4.3", default-features = false }

@@ -1,0 +1,529 @@
+//! Batch forward NTTs on the GPU: the trace commit's RS encoding and WHIR's `g` codewords, each
+//! followed by its Merkle tree on the same GPU buffer.
+//!
+//! The values are the CPU code's, bit for bit:
+//! - RS encoding: `eval_to_coeff_rs_message` on every column, zero padding to the codeword height
+//!   `N`, then the natural-order DFT over `two_adic_generator(log N)`.
+//! - WHIR `g`: the extension coefficients zero-padded to `N`, then the same DFT lane by lane (the
+//!   degree-4 extension's two-adic generators up to 2^27 are the base field's).
+//!
+//! With `n` coefficients and `K = N / n`, row `K t + r` of the codeword is
+//! `sum_j (c_j w_N^(r j)) w_n^(t j)`. So the codeword, read as `n` rows of `K W` values, is a
+//! batch of `K W` natural-order DFTs of length `n` whose inputs are the coefficients scaled per
+//! coset `r`. The first pass reads the `n x W` coefficients and scales them; no zero is stored.
+
+use std::{any::TypeId, sync::OnceLock, time::Instant};
+
+use openvm_metal_common::{
+    bytes_of, parallel_copy, Arg, Batch, MetalBuffer, MetalContext, MetalError, Pod, PooledBuffer,
+};
+use p3_baby_bear::BabyBear;
+use p3_field::{extension::BinomialExtensionField, PrimeCharacteristicRing, TwoAdicField};
+use p3_util::log2_strict_usize;
+use tracing::info_span;
+
+use super::{
+    fallback, injected_failure, merkle, word, Committed, FailPoint, Path, MERKLE_GPU, NTT_GPU,
+};
+use crate::prover::poly::eval_to_coeff_rs_message;
+
+type Ef4 = BinomialExtensionField<BabyBear, 4>;
+
+/// Root tables: `lo[i] = g^i` for `i < 2^LOG_LO`, `hi[i] = g^(i 2^LOG_LO)` for `i < 2^LOG_HI`,
+/// with `g = two_adic_generator(27)`. The shader hard-codes these sizes.
+const LOG_LO: usize = 14;
+const LOG_HI: usize = 13;
+/// The shader reads inner-stage roots from `hi` alone, which holds them for up to 13 stages.
+const MAX_STAGES: u32 = 13;
+/// The PLE chunk map keeps one chunk in 32 registers.
+const MAX_LOG_CHUNK: usize = 5;
+/// The shaders index rows and words in 32 bits.
+const MAX_WORDS: usize = 1 << 31;
+
+/// Mirrors `NttParams` in ntt.metal.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NttParams {
+    log_n: u32,
+    log_ns: u32,
+    t: u32,
+    log_c: u32,
+    width: u32,
+    src_mode: u32,
+    src_width: u32,
+    log_big: u32,
+}
+
+/// Mirrors `PleParams` in ntt.metal.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PleParams {
+    height: u32,
+    width: u32,
+    log_chunk: u32,
+}
+
+// SAFETY: only u32 fields, so no padding.
+unsafe impl Pod for NttParams {}
+unsafe impl Pod for PleParams {}
+
+/// Whether RS encodings over `F` and WHIR codewords over `EF` can run on the GPU.
+pub(super) fn available<F: 'static, EF: 'static>() -> bool {
+    TypeId::of::<F>() == TypeId::of::<BabyBear>()
+        && TypeId::of::<EF>() == TypeId::of::<Ef4>()
+        && openvm_metal_common::context().is_some_and(|ctx| twiddles(ctx).is_ok())
+}
+
+struct Twiddles {
+    lo: MetalBuffer,
+    hi: MetalBuffer,
+}
+
+/// The root tables, made once. An error when Plonky3's generators are not all powers of
+/// `two_adic_generator(27)` (then the tables would not give the CPU's roots).
+fn twiddles(ctx: &MetalContext) -> Result<&'static Twiddles, MetalError> {
+    static TW: OnceLock<Result<Twiddles, String>> = OnceLock::new();
+    TW.get_or_init(|| {
+        if BabyBear::TWO_ADICITY != 27 {
+            return Err(format!("BabyBear two-adicity {}", BabyBear::TWO_ADICITY));
+        }
+        for bits in 1..=27 {
+            if BabyBear::two_adic_generator(bits).square() != BabyBear::two_adic_generator(bits - 1)
+            {
+                return Err(format!(
+                    "two_adic_generator({bits}) squared is not the next one"
+                ));
+            }
+        }
+        let g = BabyBear::two_adic_generator(27);
+        let lo: Vec<u32> = g.powers().take(1 << LOG_LO).map(word).collect();
+        let hi: Vec<u32> = g
+            .exp_power_of_2(LOG_LO)
+            .powers()
+            .take(1 << LOG_HI)
+            .map(word)
+            .collect();
+        let upload = |words: &[u32]| -> Result<MetalBuffer, String> {
+            let buf = ctx.buffer(words.len() * 4).map_err(|e| e.0)?;
+            // SAFETY: a new buffer no GPU work uses yet.
+            unsafe { buf.as_mut_slice::<u32>() }.copy_from_slice(words);
+            Ok(buf)
+        };
+        Ok(Twiddles {
+            lo: upload(&lo)?,
+            hi: upload(&hi)?,
+        })
+    })
+    .as_ref()
+    .map_err(|e| MetalError(e.clone()))
+}
+
+/// One pass: `t` stages, `2^log_c` sub-transforms per threadgroup.
+#[derive(Clone, Copy, Debug)]
+struct Pass {
+    t: u32,
+    log_c: u32,
+}
+
+/// How one batch NTT runs: `n = 2^log_n` rows of `width = K W` words; see the module docs.
+#[derive(Debug)]
+struct NttPlan {
+    log_n: u32,
+    width: usize,
+    src_width: usize,
+    log_big: u32,
+    passes: Vec<Pass>,
+    /// Columns per threadgroup (one column slice) and threadgroup height.
+    bt: usize,
+    ty: usize,
+    slices: usize,
+    /// Bytes of each of the two pass buffers.
+    bytes: usize,
+}
+
+/// Tuning, read once: words of threadgroup memory per tile (default: the device limit) and the
+/// shortest contiguous run of a tile row, in bytes.
+fn tuning(ctx: &MetalContext) -> (usize, usize) {
+    static T: OnceLock<(usize, usize)> = OnceLock::new();
+    *T.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+        let max_words = ctx.max_tg_memory() / 4;
+        let words = env("OPENVM_METAL_NTT_TG_WORDS").map_or(max_words, |w| w.clamp(256, max_words));
+        let run = env("OPENVM_METAL_NTT_RUN_BYTES").unwrap_or(64);
+        (words, run)
+    })
+}
+
+/// `None` when the sizes are outside what the shaders handle.
+fn ntt_plan(ctx: &MetalContext, log_n: usize, src_width: usize, log_big: usize) -> Option<NttPlan> {
+    if log_n == 0 || log_big < log_n || log_big > 27 || src_width == 0 {
+        return None;
+    }
+    let width = (1usize << (log_big - log_n)).checked_mul(src_width)?;
+    let words = width.checked_mul(1 << log_n)?;
+    let bytes = words.checked_mul(4)?;
+    if words >= MAX_WORDS || bytes > ctx.max_buffer_len() {
+        return None;
+    }
+    let (tg_words, run_bytes) = tuning(ctx);
+    let slices = width.div_ceil(32);
+    let bt = width.div_ceil(slices);
+    let max_tile_rows = tg_words / bt;
+    if max_tile_rows < 2 {
+        return None;
+    }
+    let log_rows = max_tile_rows.ilog2();
+    // Enough consecutive sub-transforms that each tile row is a run of at least `run_bytes`.
+    let mut log_c = 0u32;
+    while (bt << log_c) * 4 < run_bytes && log_c + 1 < log_rows {
+        log_c += 1;
+    }
+    let t_max = (log_rows - log_c).min(MAX_STAGES) as usize;
+    let count = log_n.div_ceil(t_max);
+    let passes = (0..count)
+        .map(|i| {
+            let t = (log_n / count + usize::from(i < log_n % count)) as u32;
+            // A tile never covers more than the whole transform.
+            Pass {
+                t,
+                log_c: log_c.min(log_n as u32 - t),
+            }
+        })
+        .collect();
+    let max_threads = ctx.max_group_size("ntt_pass");
+    let ty = (256 / bt).max(1).min(max_threads / bt);
+    if ty == 0 {
+        return None;
+    }
+    Some(NttPlan {
+        log_n: log_n as u32,
+        width,
+        src_width,
+        log_big: log_big as u32,
+        passes,
+        bt,
+        ty,
+        slices,
+        bytes,
+    })
+}
+
+/// Encodes the passes. Pass 1 reads the `n x W` source `src`, the others the previous pass's
+/// output; the passes alternate between `bufs[0]` and `bufs[1]`, starting with `bufs[0]`, so
+/// `src` may be `bufs[1]`. Returns the index of the buffer that holds the result.
+fn encode_ntt<'b>(
+    batch: &mut Batch<'_, 'b>,
+    plan: &NttPlan,
+    tw: &'b Twiddles,
+    src: &'b MetalBuffer,
+    bufs: [&'b MetalBuffer; 2],
+) -> usize {
+    let mut a = 0u32;
+    let mut out = 0;
+    let mut input = src;
+    for (i, pass) in plan.passes.iter().enumerate() {
+        let prm = NttParams {
+            log_n: plan.log_n,
+            log_ns: a,
+            t: pass.t,
+            log_c: pass.log_c,
+            width: plan.width as u32,
+            src_mode: u32::from(i == 0),
+            src_width: plan.src_width as u32,
+            log_big: plan.log_big,
+        };
+        let tile_rows = 1usize << (pass.t + pass.log_c);
+        let tiles = 1usize << (plan.log_n - pass.t - pass.log_c);
+        // SAFETY: each tile reads its rows of `input` (n rows of width, or of src_width words
+        // in pass 1) and writes its own rows of `bufs[out]` (n rows of width words); every
+        // index is below n * width < 2^31; `input` and `bufs[out]` are different buffers.
+        unsafe {
+            batch.dispatch_tiles(
+                "ntt_pass",
+                &[
+                    Arg::Buf(input, 0),
+                    Arg::Buf(bufs[out], 0),
+                    Arg::Buf(&tw.lo, 0),
+                    Arg::Buf(&tw.hi, 0),
+                    Arg::Bytes(bytes_of(&prm)),
+                ],
+                [tiles, plan.slices],
+                [plan.bt, plan.ty],
+                tile_rows * plan.bt * 4,
+            )
+        };
+        a += pass.t;
+        input = bufs[out];
+        out ^= 1;
+    }
+    out ^ 1
+}
+
+/// The `L x L` map `eval_to_coeff_rs_message` applies to every chunk (`L = 2^l_skip`), row-major
+/// in Montgomery form, made by running that function on the unit vectors.
+fn ple_matrix(l_skip: usize) -> [u32; 1024] {
+    let len = 1usize << l_skip;
+    let mut mat = [0u32; 1024];
+    for k in 0..len {
+        let mut unit = vec![BabyBear::ZERO; len];
+        unit[k] = BabyBear::ONE;
+        for (r, v) in eval_to_coeff_rs_message(l_skip, &unit)
+            .into_iter()
+            .enumerate()
+        {
+            mat[r * len + k] = word(v);
+        }
+    }
+    mat
+}
+
+/// `len` values of `T` from the start of `buf`, copied on several threads.
+///
+/// # Safety
+/// No GPU work may write `buf` meanwhile, and its first `len * size_of::<T>()` bytes must be
+/// valid `T` values.
+unsafe fn copy_out<T: Copy>(buf: &MetalBuffer, len: usize) -> Vec<T> {
+    let bytes = len * std::mem::size_of::<T>();
+    assert!(bytes <= buf.len(), "openvm-metal: copy past the buffer end");
+    let mut out = Vec::<T>::with_capacity(len);
+    // SAFETY: `out` has room for `len` values, and the buffer holds `bytes` valid bytes of T
+    // (the caller's contract); the ranges do not overlap. All `len` values are written.
+    unsafe {
+        parallel_copy(buf.contents(), out.as_mut_ptr().cast::<u8>(), bytes);
+        out.set_len(len);
+    }
+    out
+}
+
+/// The pass buffer that holds the codeword; the other one goes back to the pool before the tree.
+fn keep(bufs: [PooledBuffer; 2], result: usize) -> PooledBuffer {
+    let [a, b] = bufs;
+    if result == 0 {
+        a
+    } else {
+        b
+    }
+}
+
+/// Builds the Merkle tree of `rows` on the GPU while the host copies them out.
+fn tree_and_copy<T: Copy + Send>(
+    ctx: &'static MetalContext,
+    mplan: &merkle::MerklePlan,
+    rows: &MetalBuffer,
+    len: usize,
+    width: usize,
+    height: usize,
+    rows_per_query: usize,
+) -> Result<(Vec<T>, merkle::GpuTree), MetalError> {
+    let start = Instant::now();
+    // SAFETY (copy_out): the tree kernels only read `rows`, and the callers pass the type the
+    // NTT wrote (BabyBear words, or extension values of four of them).
+    let copy = || (unsafe { copy_out::<T>(rows, len) }, start.elapsed());
+    std::thread::scope(|scope| {
+        // If the OS has no thread to spare, the copy runs here after the tree.
+        let thread = std::thread::Builder::new()
+            .name("openvm-metal-copy".into())
+            .spawn_scoped(scope, copy);
+        let tree = merkle::encode_tree(ctx, mplan, rows, width, height, rows_per_query);
+        let tree_time = start.elapsed();
+        let (values, copy_time) = match thread {
+            Ok(handle) => handle
+                .join()
+                .map_err(|_| MetalError("the codeword copy panicked".into()))?,
+            Err(e) => {
+                tracing::debug!("openvm-metal: no copy thread ({e}); copying after the tree");
+                copy()
+            }
+        };
+        tracing::debug!(
+            tree_ms = tree_time.as_secs_f64() * 1e3,
+            copy_ms = copy_time.as_secs_f64() * 1e3,
+            "metal_tree_and_copy"
+        );
+        Ok((values, tree?))
+    })
+}
+
+pub(super) fn rs_commit<F: Copy + Send + Sync + 'static>(
+    evals: &[F],
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    log_blowup: usize,
+    rows_per_query: usize,
+) -> Option<Committed<F, F>> {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
+        return None;
+    }
+    let ctx = openvm_metal_common::context()?;
+    // log_blowup first: it is cast and shifted below. Codewords stop at 2^27 rows anyway.
+    if log_blowup > 27
+        || width == 0
+        || !height.is_power_of_two()
+        || height.checked_mul(width) != Some(evals.len())
+        || l_skip > MAX_LOG_CHUNK
+        || height < (1 << l_skip)
+        || height > u32::MAX as usize
+    {
+        return None;
+    }
+    let codeword_height = height.checked_shl(log_blowup as u32)?;
+    if codeword_height < ctx.min_gpu_len {
+        return None;
+    }
+    let log_n = log2_strict_usize(height);
+    let plan = ntt_plan(ctx, log_n, width, log_n + log_blowup)?;
+    let mplan = merkle::plan::<F>(
+        ctx,
+        codeword_height * width,
+        width,
+        codeword_height,
+        rows_per_query,
+    )?;
+    match gpu_rs_commit(
+        ctx,
+        &plan,
+        &mplan,
+        evals,
+        height,
+        width,
+        l_skip,
+        rows_per_query,
+    ) {
+        Ok(out) => {
+            NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(out)
+        }
+        Err(e) => {
+            fallback(Path::Ntt, "RS encoding", &e);
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_rs_commit<F: Copy + Send + Sync + 'static>(
+    ctx: &'static MetalContext,
+    plan: &NttPlan,
+    mplan: &merkle::MerklePlan,
+    evals: &[F],
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    rows_per_query: usize,
+) -> Result<Committed<F, F>, MetalError> {
+    let codeword_height = 1usize << plan.log_big;
+    let _span = info_span!("rs_metal", width, height, codeword_height).entered();
+    injected_failure(FailPoint::Ntt)?;
+    let tw = twiddles(ctx)?;
+    let mat = ple_matrix(l_skip);
+    let chunk = 1usize << l_skip;
+    // SAFETY: F is BabyBear (checked by the caller), a repr(transparent) u32.
+    let words = unsafe { std::slice::from_raw_parts(evals.as_ptr().cast::<u32>(), evals.len()) };
+    let start = Instant::now();
+    let src = ctx.buffer_view(words)?;
+    tracing::debug!(
+        view_ms = start.elapsed().as_secs_f64() * 1e3,
+        "rs_metal_input"
+    );
+    let bufs = [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?];
+    let mut result = 0;
+    let gpu = ctx.run(|batch| {
+        let prm = PleParams {
+            height: height as u32,
+            width: width as u32,
+            log_chunk: l_skip as u32,
+        };
+        // SAFETY: one thread per (chunk, column) reads its chunk of `src` (height * width words)
+        // and writes `chunk` words of bufs[1], which holds n * K * W >= height * width words.
+        unsafe {
+            batch.dispatch(
+                "ple_rows",
+                &[
+                    Arg::Buf(&src, 0),
+                    Arg::Buf(&bufs[1], 0),
+                    Arg::Bytes(&bytes_of(&mat)[..chunk * chunk * 4]),
+                    Arg::Bytes(bytes_of(&prm)),
+                ],
+                (height / chunk) * width,
+            )
+        };
+        result = encode_ntt(batch, plan, tw, &bufs[1], [&bufs[0], &bufs[1]]);
+    })?;
+    tracing::debug!(gpu_ms = gpu * 1e3, "rs_metal_ntt");
+    drop(src);
+    let codeword = keep(bufs, result);
+    let (rows, tree) = tree_and_copy::<F>(
+        ctx,
+        mplan,
+        &codeword,
+        codeword_height * width,
+        width,
+        codeword_height,
+        rows_per_query,
+    )?;
+    drop(codeword);
+    Ok((rows, tree.layers()))
+}
+
+pub(super) fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+    coeffs: &[EF],
+    log_rows: usize,
+    rows_per_query: usize,
+) -> Option<Committed<F, EF>> {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() || TypeId::of::<EF>() != TypeId::of::<Ef4>() {
+        return None;
+    }
+    let ctx = openvm_metal_common::context()?;
+    if !coeffs.len().is_power_of_two() || log_rows > 27 || coeffs.len() > 1 << log_rows {
+        return None;
+    }
+    let rows = 1usize << log_rows;
+    if rows < ctx.min_gpu_len {
+        return None;
+    }
+    let log_n = log2_strict_usize(coeffs.len());
+    let plan = ntt_plan(ctx, log_n, 4, log_rows)?;
+    let mplan = merkle::plan::<F>(ctx, rows * 4, 4, rows, rows_per_query)?;
+    match gpu_ef4_codeword(ctx, &plan, &mplan, coeffs, rows_per_query) {
+        Ok(out) => {
+            NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(out)
+        }
+        Err(e) => {
+            fallback(Path::Ntt, "WHIR codeword", &e);
+            None
+        }
+    }
+}
+
+fn gpu_ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+    ctx: &'static MetalContext,
+    plan: &NttPlan,
+    mplan: &merkle::MerklePlan,
+    coeffs: &[EF],
+    rows_per_query: usize,
+) -> Result<Committed<F, EF>, MetalError> {
+    let rows = 1usize << plan.log_big;
+    let _span = info_span!("whir_codeword_metal", coeffs = coeffs.len(), rows).entered();
+    injected_failure(FailPoint::Ntt)?;
+    let tw = twiddles(ctx)?;
+    // SAFETY: EF is BinomialExtensionField<BabyBear, 4> (checked by the caller), #[repr(C)] over
+    // [BabyBear; 4], so the values are 4 * len Montgomery words.
+    let words =
+        unsafe { std::slice::from_raw_parts(coeffs.as_ptr().cast::<u32>(), coeffs.len() * 4) };
+    let src = ctx.buffer_view(words)?;
+    let bufs = [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?];
+    let mut result = 0;
+    let gpu = ctx.run(|batch| {
+        result = encode_ntt(batch, plan, tw, &src, [&bufs[0], &bufs[1]]);
+    })?;
+    tracing::debug!(gpu_ms = gpu * 1e3, "whir_codeword_ntt");
+    drop(src);
+    let codeword = keep(bufs, result);
+    let (values, tree) = tree_and_copy::<EF>(ctx, mplan, &codeword, rows, 4, rows, rows_per_query)?;
+    drop(codeword);
+    Ok((values, tree.layers()))
+}

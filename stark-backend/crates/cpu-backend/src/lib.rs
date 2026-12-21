@@ -24,6 +24,9 @@ pub mod merkle;
 mod pcs_data;
 mod row_major_ops;
 mod stacked_reduction;
+/// Round 0 of the stacked reduction, public for the differential tests.
+#[doc(hidden)]
+pub mod stacked_round0;
 mod two_adic;
 mod whir;
 

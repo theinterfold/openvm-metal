@@ -28,8 +28,8 @@ use tracing::instrument;
 use crate::{
     device::eval_to_coeff_cpu,
     merkle::{
-        build_digest_layers, hash_rows_packed_babybear, hash_rows_with_padding, reinterpret_vec,
-        CpuMerkleTree,
+        build_digest_layers, build_digest_layers_packed_babybear, hash_rows_packed_babybear,
+        hash_rows_with_padding, metal_digest_layers, reinterpret_vec, CpuMerkleTree,
     },
     two_adic::DftTwiddles,
 };
@@ -74,32 +74,11 @@ where
     let num_sumcheck_rounds = whir_params.num_sumcheck_rounds();
     let twiddles = DftTwiddles::new(l_skip);
 
-    // Phase 1: MLE conversion using allocation-free eval_to_coeff_cpu
-    let mles: Vec<Vec<SC::F>> = tracing::info_span!("whir_mle_conversion").in_scope(|| {
-        committed_mats
-            .par_iter()
-            .flat_map(|(mat, _)| {
-                mat.par_columns().map(|col| {
-                    let mut x = eval_to_coeff_cpu(col, &twiddles);
-                    Mle::coeffs_to_evals_inplace(&mut x);
-                    x
-                })
-            })
-            .collect()
-    });
-
-    // Phase 2: Batch into f_evals, then drop mles to free ~300MB
-    let mut f_evals: Vec<SC::EF> = tracing::info_span!("whir_f_evals_batch").in_scope(|| {
-        (0..1usize << m)
-            .into_par_iter()
-            .map(|i| {
-                mles.iter()
-                    .zip(mu_powers.iter())
-                    .fold(SC::EF::ZERO, |acc, (mle_j, mu_j)| acc + *mu_j * mle_j[i])
-            })
-            .collect()
-    });
-    drop(mles);
+    // Phases 1 and 2: the batched MLE f = sum_j mu^j * mle_j (openvm-metal: on the GPU when
+    // available).
+    let mut f_evals: Vec<SC::EF> =
+        metal_f_evals::<SC>(committed_mats, &mu_powers, l_skip, &twiddles)
+            .unwrap_or_else(|| f_evals_cpu::<SC>(committed_mats, &mu_powers, &twiddles, m));
 
     let mut w_evals = evals_mobius_eq_hypercube(u);
 
@@ -185,6 +164,12 @@ where
         let (g_tree, z_0) = if !is_last_round {
             let g_tree =
                 tracing::info_span!("whir_dft_merkle", round = whir_round).in_scope(|| {
+                    // openvm-metal: the codeword and its tree on the GPU when available.
+                    if let Some(tree) =
+                        metal_g_tree::<SC>(g_mle.coeffs(), log_rs_domain_size - 1, 1 << k_whir)
+                    {
+                        return tree;
+                    }
                     let dft = Radix2DitParallel::default();
                     let mut g_coeffs = g_mle.coeffs().to_vec();
                     debug_assert_eq!(g_coeffs.len(), 1 << (m - k_whir));
@@ -266,12 +251,27 @@ where
         if !is_last_round {
             // Fused w_evals accumulation without intermediate allocation
             tracing::info_span!("whir_w_evals_accum", round = whir_round).in_scope(|| {
-                // z_0 is in extension field — must use EF arithmetic
-                w_evals_accumulate_ef::<SC>(&mut w_evals, z_0.unwrap(), gamma);
-                // z_i values are in base field — use base field eq + EF accumulate
-                for (z_i, gamma_pow) in zs.into_iter().zip(gamma.powers().skip(2)) {
-                    w_evals_accumulate_base::<SC>(&mut w_evals, z_i, gamma_pow);
+                let z_0 = z_0.unwrap();
+                // openvm-metal: on the GPU when available; `w_evals` changes only on success.
+                let reference =
+                    openvm_stark_backend::prover::metal::check_enabled().then(|| w_evals.clone());
+                if openvm_stark_backend::prover::metal::whir_w_accumulate(
+                    &mut w_evals,
+                    z_0,
+                    gamma,
+                    &zs,
+                )
+                .is_some()
+                {
+                    if let Some(mut cpu) = reference {
+                        let _span = tracing::info_span!("whir_w_metal_check").entered();
+                        w_evals_accumulate_cpu::<SC>(&mut cpu, z_0, gamma, &zs);
+                        assert!(cpu == w_evals, "whir_w_metal_check: GPU w_evals differ");
+                        tracing::info!(len = cpu.len(), "whir_w_metal_check: Metal matches CPU");
+                    }
+                    return;
                 }
+                w_evals_accumulate_cpu::<SC>(&mut w_evals, z_0, gamma, &zs);
             });
         }
 
@@ -292,6 +292,149 @@ where
         codeword_merkle_proofs,
         final_poly: final_poly.ok_or(WhirProverError::FinalPolyNone)?,
     })
+}
+
+/// The CPU batched MLE: every column through `eval_to_coeff_cpu` and `coeffs_to_evals`, then
+/// `f[i] = sum_j mu^j * mle_j[i]`.
+fn f_evals_cpu<SC>(
+    committed_mats: &[(&ColMajorMatrix<SC::F>, &CpuMerkleTree<SC::F, SC::Digest>)],
+    mu_powers: &[SC::EF],
+    twiddles: &DftTwiddles<SC::F>,
+    m: usize,
+) -> Vec<SC::EF>
+where
+    SC: StarkProtocolConfig,
+    SC::F: TwoAdicField,
+    SC::EF: ExtensionField<SC::F>,
+{
+    // Phase 1: MLE conversion using allocation-free eval_to_coeff_cpu
+    let mles: Vec<Vec<SC::F>> = tracing::info_span!("whir_mle_conversion").in_scope(|| {
+        committed_mats
+            .par_iter()
+            .flat_map(|(mat, _)| {
+                mat.par_columns().map(|col| {
+                    let mut x = eval_to_coeff_cpu(col, twiddles);
+                    Mle::coeffs_to_evals_inplace(&mut x);
+                    x
+                })
+            })
+            .collect()
+    });
+
+    // Phase 2: Batch into f_evals, then drop mles to free ~300MB
+    tracing::info_span!("whir_f_evals_batch").in_scope(|| {
+        (0..1usize << m)
+            .into_par_iter()
+            .map(|i| {
+                mles.iter()
+                    .zip(mu_powers.iter())
+                    .fold(SC::EF::ZERO, |acc, (mle_j, mu_j)| acc + *mu_j * mle_j[i])
+            })
+            .collect()
+    })
+}
+
+/// openvm-metal: the batched MLE on the GPU. `None`: use the CPU code.
+fn metal_f_evals<SC>(
+    committed_mats: &[(&ColMajorMatrix<SC::F>, &CpuMerkleTree<SC::F, SC::Digest>)],
+    mu_powers: &[SC::EF],
+    l_skip: usize,
+    twiddles: &DftTwiddles<SC::F>,
+) -> Option<Vec<SC::EF>>
+where
+    SC: StarkProtocolConfig,
+    SC::F: TwoAdicField,
+    SC::EF: ExtensionField<SC::F>,
+{
+    let mats = committed_mats.iter().map(|(mat, _)| *mat).collect_vec();
+    let f = tracing::info_span!("whir_mle_conversion").in_scope(|| {
+        openvm_stark_backend::prover::metal::whir_batched_mle(&mats, mu_powers, l_skip)
+    })?;
+    if openvm_stark_backend::prover::metal::check_enabled() {
+        let _span = tracing::info_span!("whir_mle_metal_check").entered();
+        let m = log2_strict_usize(f.len());
+        let cpu = f_evals_cpu::<SC>(committed_mats, mu_powers, twiddles, m);
+        assert!(cpu == f, "whir_mle_metal_check: GPU batched MLE differs");
+        tracing::info!(len = f.len(), "whir_mle_metal_check: Metal matches CPU");
+    }
+    Some(f)
+}
+
+/// openvm-metal: WHIR's `g` codeword (`coeffs` zero-padded to `2^log_rows`, DFT) and its Merkle
+/// tree on the GPU. `None`: use the CPU code.
+fn metal_g_tree<SC>(
+    coeffs: &[SC::EF],
+    log_rows: usize,
+    rows_per_query: usize,
+) -> Option<CpuMerkleTree<SC::EF, SC::Digest>>
+where
+    SC: StarkProtocolConfig,
+    SC::F: TwoAdicField + Ord,
+    SC::EF: TwoAdicField + ExtensionField<SC::F> + Ord,
+{
+    use std::any::TypeId;
+    if TypeId::of::<SC::F>() != TypeId::of::<BabyBear>()
+        || TypeId::of::<SC::Digest>() != TypeId::of::<[BabyBear; 8]>()
+    {
+        return None;
+    }
+    let (g_rs, layers) = openvm_stark_backend::prover::metal::ef4_codeword::<BabyBear, SC::EF>(
+        coeffs,
+        log_rows,
+        rows_per_query,
+    )?;
+    if openvm_stark_backend::prover::metal::check_enabled() {
+        let _span = tracing::info_span!("whir_codeword_metal_check").entered();
+        let mut cpu = coeffs.to_vec();
+        cpu.resize(1 << log_rows, SC::EF::ZERO);
+        let cpu = Radix2DitParallel::default().dft(cpu);
+        assert!(
+            cpu == g_rs,
+            "whir_codeword_metal_check: GPU codeword differs"
+        );
+        // SAFETY: ef4_codeword returned Some, so SC::EF is BinomialExtensionField<BabyBear, 4>,
+        // #[repr(C)] over [BabyBear; 4].
+        let bb_vals: &[BabyBear] =
+            unsafe { std::slice::from_raw_parts(cpu.as_ptr().cast::<BabyBear>(), cpu.len() * 4) };
+        let cpu_layers = build_digest_layers_packed_babybear(
+            hash_rows_packed_babybear(bb_vals, 4, cpu.len(), cpu.len()),
+            rows_per_query,
+        );
+        assert!(
+            cpu_layers == layers,
+            "whir_codeword_metal_check: GPU Merkle layers differ"
+        );
+        tracing::info!(
+            rows = cpu.len(),
+            "whir_codeword_metal_check: Metal matches CPU"
+        );
+    }
+    // SAFETY: SC::Digest is [BabyBear; 8] (checked above).
+    let layers = layers
+        .into_iter()
+        .map(|layer| unsafe { reinterpret_vec(layer) })
+        .collect();
+    let backing_matrix = p3_matrix::dense::RowMajorMatrix::new(g_rs, 1);
+    // SAFETY: the GPU layers are the Merkle tree of `g_rs` (OPENVM_METAL_CHECK tests this).
+    Some(unsafe { CpuMerkleTree::from_raw_parts(backing_matrix, layers, rows_per_query) })
+}
+
+/// The CPU `w_evals` update: `w += gamma eq(z_0) + sum_i gamma^(i + 2) eq(zs[i])`.
+fn w_evals_accumulate_cpu<SC: StarkProtocolConfig>(
+    w_evals: &mut [SC::EF],
+    z_0: SC::EF,
+    gamma: SC::EF,
+    zs: &[SC::F],
+) where
+    SC::F: TwoAdicField,
+    SC::EF: ExtensionField<SC::F>,
+{
+    // z_0 is in extension field — must use EF arithmetic
+    w_evals_accumulate_ef::<SC>(w_evals, z_0, gamma);
+    // z_i values are in base field — use base field eq + EF accumulate
+    for (&z_i, gamma_pow) in zs.iter().zip(gamma.powers().skip(2)) {
+        w_evals_accumulate_base::<SC>(w_evals, z_i, gamma_pow);
+    }
 }
 
 /// w_evals accumulation when z is in the extension field.
@@ -385,6 +528,30 @@ where
     let height = g_rs.len();
     let num_leaves = height.next_power_of_two();
     let ef_width = SC::D_EF;
+
+    // openvm-metal: leaf hashes and layers on the GPU when available, for BabyBear's degree-4
+    // extension only: its elements are four contiguous BabyBear values without padding.
+    let metal_layers = (TypeId::of::<SC::F>() == TypeId::of::<BabyBear>()
+        && TypeId::of::<SC::EF>()
+            == TypeId::of::<p3_field::extension::BinomialExtensionField<BabyBear, 4>>())
+    .then(|| {
+        // The width is the concrete degree 4, not the overridable SC::D_EF.
+        const EF4_WIDTH: usize = 4;
+        // SAFETY: SC::F is BabyBear and SC::EF is BinomialExtensionField<BabyBear, 4>,
+        // #[repr(C)] over [BabyBear; 4], so g_rs is height * 4 BabyBear values.
+        let base_vals: &[SC::F] = unsafe {
+            std::slice::from_raw_parts(g_rs.as_ptr().cast::<SC::F>(), height * EF4_WIDTH)
+        };
+        tracing::info_span!("merkle_tree").in_scope(|| {
+            metal_digest_layers::<SC::F, SC::Digest>(base_vals, EF4_WIDTH, height, rows_per_query)
+        })
+    })
+    .flatten();
+    if let Some(layers) = metal_layers {
+        let backing_matrix = p3_matrix::dense::RowMajorMatrix::new(g_rs, 1);
+        // SAFETY: the GPU layers equal the CPU layers (OPENVM_METAL_CHECK tests this).
+        return unsafe { CpuMerkleTree::from_raw_parts(backing_matrix, layers, rows_per_query) };
+    }
 
     // Phase 1: Leaf hashing — packed SIMD for BabyBear, allocation-free fallback otherwise.
     let row_hashes: Vec<SC::Digest> = tracing::info_span!("merkle_tree").in_scope(|| {

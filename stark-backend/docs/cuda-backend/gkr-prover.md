@@ -96,6 +96,15 @@ CUDA kernels: `crates/cuda-backend/cuda/src/logup_zerocheck/gkr.cu`
 
 In our use case (LogUp), the denominators have the form `q(x) = alpha + f(x)` where `alpha` is a random challenge. `log_gkr_input_evals` returns leaves **without** alpha applied, plus the `alpha` value. The `alpha` addition is then done inside `fractional_sumcheck_gpu` during tree build: the first layer uses `frac_build_tree_layer(..., apply_alpha=true)` to apply alpha while building parents, and `frac_add_alpha` applies alpha to the preserved second half needed for later reverts. The GKR prover itself is generic over any `(p, q)` leaf fractions.
 
+The openvm-metal CPU backend can build the same leaves on Apple GPUs (`prover/metal/gkr_input.rs`), with
+`alpha` already added to every `q`. It compiles each AIR's interactions from the symbolic DAG into sparse
+sums of `c`, `c * x_i` and `c * x_i * x_j` over the common main trace, folds the beta powers, bus index and
+`alpha` into the denominator coefficients and the norm factor into the numerator, and a kernel writes the
+fractions of each trace straight into the pooled GKR input. Padding rows get `(0, alpha)`. Traces it does not
+cover (degree above 2, rotations, preprocessed or cached parts, public values, challenges, lifted or small
+traces, or any error on the GPU) are evaluated on the CPU as before, and a failure before the input is complete
+gives the whole input back to the CPU. `OPENVM_METAL_CHECK=1` compares every fraction with the CPU evaluation.
+
 ### Tree build
 
 Input: `2^n` leaf pairs in a `DeviceBuffer<Frac<EF>>` called `layer`. `Frac<EF>` is a struct `{ p: EF, q: EF }` (`FracExt` on the CUDA side), so the buffer is an array of structs: `[(p_0, q_0), (p_1, q_1), ...]`. Leaf at index `i` holds `(p(x), q(x))` for hypercube point `x = (x_1, ..., x_n)` where `i = x_1 * 2^{n-1} + ... + x_n * 2^0` (big-endian).
@@ -312,6 +321,14 @@ Otherwise it falls back to fold-eval.
 - `tmp_block_sums` — block-level partial sums for reduction; reused for `eq_r_window` upload during multifold (safe because the two uses don't overlap temporally)
 
 ### GPU memory accounting
+
+This section covers the CUDA kernels. The openvm-metal GKR on Apple GPUs keeps the whole tree and
+three eq buffers, about `(1 + 7/16) * 2^n * |Frac|` on top of the pooled input. `ProvingMemoryConfig` models it
+separately when `metal_gkr` is set (see `gkr_memory_bytes`).
+The Metal input builder adds no term to that model. It writes into the pooled input and finishes before the
+tree is allocated. It keeps at most one trace view alive (a staging copy, when the trace cannot be aliased, is
+at most the input size), and it builds unstacked CPU rows only for the traces left to the CPU: a subset of what
+the CPU builder holds beside an input-sized layer.
 
 Let:
 - `n = log2(total_leaves)`

@@ -11,6 +11,7 @@ use openvm_stark_backend::{
     prover::{
         poly::evals_eq_hypercube,
         stacked_pcs::StackedSlice,
+        metal::check_enabled,
         stacked_reduction::StackedReductionProver,
         sumcheck::{batch_fold_mle_evals, sumcheck_round0_deg, sumcheck_round_poly_evals},
         ColMajorMatrix, ColMajorMatrixView, MatrixDimensions, ProverBackend,
@@ -24,7 +25,10 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 
 use crate::{
-    backend::CpuBackend, device::CpuDevice, pcs_data::CpuStackedPcsData, two_adic::DftTwiddles,
+    backend::CpuBackend,
+    device::CpuDevice,
+    pcs_data::CpuStackedPcsData,
+    stacked_round0::{self, rot_prev},
 };
 
 /// Optimized PLE fold: precompute barycentric weights once, then evaluate each element
@@ -111,16 +115,6 @@ struct TraceViewMeta {
     slice: StackedSlice,
     lambda_eq_idx: usize,
     lambda_rot_idx: Option<usize>,
-}
-
-/// `x_int` is the integer representation of point on H_n.
-fn rot_prev(x_int: usize, n: usize) -> usize {
-    debug_assert!(x_int < (1 << n));
-    if x_int == 0 {
-        (1 << n) - 1
-    } else {
-        x_int - 1
-    }
 }
 
 fn fold_eval_map<EF>(
@@ -237,7 +231,6 @@ where
         let s_0_deg = sumcheck_round0_deg(l_skip, d);
         let g = SC::F::GENERATOR;
         let coset_shifts: Vec<SC::F> = g.powers().skip(1).take(d).collect_vec();
-        let twiddles = DftTwiddles::new(l_skip);
 
         // Extract all self-field references before parallel iteration to satisfy borrow checker
         let ht_diff_idxs = &self.ht_diff_idxs;
@@ -300,80 +293,30 @@ where
                     .iter()
                     .map(|tv| tv.lambda_rot_idx.map(|idx| lambda_pows[idx]))
                     .collect();
-                let num_traces = q_cols.len();
-
-                // Parallel fold-reduce over x-points in H_{n_lift}.
-                // Each thread reuses its own DFT and weighted-sum buffers.
-                type Acc<F, EF> = (Vec<[EF; 2]>, Vec<F>, Vec<F>, Vec<EF>, Vec<EF>);
-                let (evals, _, _, _, _): Acc<SC::F, SC::EF> =
-                    (0..1usize << n_lift).into_par_iter().par_fold_reduce(
-                        || -> Acc<SC::F, SC::EF> {
-                            (
-                                vec![[SC::EF::ZERO; 2]; d_n],
-                                vec![SC::F::ZERO; n_skip],
-                                vec![SC::F::ZERO; n_skip],
-                                vec![SC::EF::ZERO; d_n],
-                                vec![SC::EF::ZERO; d_n],
-                            )
-                        },
-                        |(mut result, mut coeffs, mut coset, mut w_eq, mut w_rot), x| {
-                            // Zero out per-x weighted sums
-                            for v in w_eq.iter_mut() {
-                                *v = SC::EF::ZERO;
-                            }
-                            for v in w_rot.iter_mut() {
-                                *v = SC::EF::ZERO;
-                            }
-
-                            // Phase 1: For each trace, iDFT + coset DFTs, accumulate weighted sums
-                            for t in 0..num_traces {
-                                let col = q_cols[t];
-                                let height = col.len();
-
-                                // Read n_skip evaluations from column at block x
-                                for z in 0..n_skip {
-                                    coeffs[z] = col[((x << l_skip) + z) % height];
-                                }
-                                twiddles.idft_inplace(&mut coeffs);
-
-                                let le = lambda_eqs[t];
-                                let lr = lambda_rots[t];
-                                for (c_idx, &shift) in coset_shifts.iter().enumerate() {
-                                    coset.copy_from_slice(&coeffs);
-                                    twiddles.coset_dft_inplace(&mut coset, shift);
-
-                                    for z_idx in 0..n_skip {
-                                        let rm_idx = z_idx * d + c_idx;
-                                        let q = coset[z_idx];
-                                        w_eq[rm_idx] += le * q;
-                                        if let Some(lr) = lr {
-                                            w_rot[rm_idx] += lr * q;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Phase 2: Multiply weighted sums by precomputed z-scalars and
-                            // x-dependent eq evaluations
-                            let eq_cube = eq_rs[x];
-                            let k_rot_cube = eq_rs[rot_prev(x, n_lift)];
-                            let delta = k_rot_cube - eq_cube;
-
-                            for rm_idx in 0..d_n {
-                                let (pe, pr, p1) = pre_z[rm_idx];
-                                result[rm_idx][0] += (pe * eq_cube) * w_eq[rm_idx];
-                                result[rm_idx][1] += (pr * eq_cube + p1 * delta) * w_rot[rm_idx];
-                            }
-                            (result, coeffs, coset, w_eq, w_rot)
-                        },
-                        |(mut a_result, a1, a2, a3, a4), (b_result, _, _, _, _)| {
-                            for (ai, bi) in a_result.iter_mut().zip(b_result.iter()) {
-                                ai[0] += bi[0];
-                                ai[1] += bi[1];
-                            }
-                            (a_result, a1, a2, a3, a4)
-                        },
+                let evals = stacked_round0::window_evals(
+                    l_skip,
+                    &q_cols,
+                    eq_rs,
+                    &lambda_eqs,
+                    &lambda_rots,
+                    &pre_z,
+                    &coset_shifts,
+                );
+                if check_enabled() {
+                    let reference = stacked_round0::window_evals_reference(
+                        l_skip,
+                        &q_cols,
+                        eq_rs,
+                        &lambda_eqs,
+                        &lambda_rots,
+                        &pre_z,
+                        &coset_shifts,
                     );
+                    assert!(
+                        evals == reference,
+                        "stacked_round0_check: log_height {log_height} differs"
+                    );
+                }
 
                 // Convert accumulated coset evaluations to polynomial coefficients
                 std::array::from_fn(|wd| {

@@ -15,6 +15,9 @@ pub mod error;
 mod hal;
 mod logup_zerocheck;
 mod matrix;
+/// openvm-metal: GPU entry points for the CPU backend. Each returns `None` when Metal is off,
+/// unavailable, or the input is too small, and the caller then runs its CPU code.
+pub mod metal;
 pub mod metrics;
 pub mod poly;
 pub mod stacked_pcs;
@@ -106,6 +109,10 @@ where
         mpk: &'a DeviceMultiStarkProvingKey<PB>,
         unsorted_ctx: ProvingContext<PB>,
     ) -> Result<Self::Proof, Self::Error> {
+        // openvm-metal: OPENVM_VERIFY_EACH=1 verifies every proof right after it is made.
+        let verify_from = std::env::var_os("OPENVM_VERIFY_EACH")
+            .is_some_and(|v| v == "1")
+            .then(|| self.transcript.clone());
         let transcript = &mut self.transcript;
         transcript.observe_commit(mpk.vk_pre_hash);
 
@@ -185,7 +192,7 @@ where
         let (gkr_proof, batch_constraint_proof) = constraints_proof.into();
         let (stacking_proof, whir_proof) = opening_proof.into();
 
-        Ok(Proof::<SC> {
+        let proof = Proof::<SC> {
             public_values,
             trace_vdata,
             common_main_commit,
@@ -193,6 +200,56 @@ where
             batch_constraint_proof,
             stacking_proof,
             whir_proof,
-        })
+        };
+        // openvm-metal: log a digest of each proof so builds can be compared byte for byte.
+        if std::env::var_os("OPENVM_PROOF_HASH").is_some() {
+            use std::hash::Hasher;
+            let bytes = postcard::to_allocvec(&proof).expect("proof serializes");
+            let mut hasher = std::hash::DefaultHasher::new();
+            hasher.write(&bytes);
+            info!(proof_hash = %format!("{:016x}", hasher.finish()), proof_bytes = bytes.len(), "proof_digest");
+            let part = |value: &dyn erased_part::Part| -> String {
+                let mut hasher = std::hash::DefaultHasher::new();
+                hasher.write(&value.bytes());
+                format!("{:08x}", hasher.finish() >> 32)
+            };
+            info!(
+                public_values = %part(&proof.public_values),
+                trace_vdata = %part(&proof.trace_vdata),
+                common_main_commit = %part(&proof.common_main_commit),
+                gkr = %part(&proof.gkr_proof),
+                batch_constraint = %part(&proof.batch_constraint_proof),
+                stacking = %part(&proof.stacking_proof),
+                whir = %part(&proof.whir_proof),
+                "proof_parts"
+            );
+        }
+        if let Some(mut verify_ts) = verify_from {
+            // A requested check that cannot run must not look like a passed one.
+            let config = self
+                .device
+                .protocol_config()
+                .and_then(|c| c.downcast_ref::<SC>())
+                .expect("OPENVM_VERIFY_EACH=1, but this device cannot give its protocol config");
+            let _span = info_span!("verify_each").entered();
+            let mvk = mpk.get_vk::<SC>();
+            match crate::verifier::verify(config, &mvk, &proof, &mut verify_ts) {
+                Ok(()) => info!("proof_verified ok"),
+                Err(e) => panic!("openvm-metal: proof does not verify: {e:?}"),
+            }
+        }
+        Ok(proof)
+    }
+}
+
+/// openvm-metal: serializes a proof part for the `proof_parts` digest log.
+mod erased_part {
+    pub trait Part {
+        fn bytes(&self) -> Vec<u8>;
+    }
+    impl<T: serde::Serialize> Part for T {
+        fn bytes(&self) -> Vec<u8> {
+            postcard::to_allocvec(self).expect("proof part serializes")
+        }
     }
 }

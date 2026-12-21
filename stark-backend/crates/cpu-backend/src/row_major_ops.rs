@@ -10,18 +10,72 @@ use p3_field::Field;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 
+/// Folded cells below which one thread folds a matrix.
+const FOLD_SERIAL_CELLS: usize = 1 << 13;
+/// Folded cells per parallel task, at least.
+#[cfg(feature = "parallel")]
+const FOLD_TASK_CELLS: usize = 1 << 11;
+
 /// Halves the height of a [RowMajorMatrix] by folding adjacent row pairs via
 /// multilinear interpolation at challenge `r`.
 ///
 /// For each pair of rows `(row_{2y}, row_{2y+1})`, the folded row is
-/// `row_{2y} * (1 - r) + row_{2y+1} * r`.
+/// `row_{2y} * (1 - r) + row_{2y+1} * r`, computed as `row_{2y} + (row_{2y+1} - row_{2y}) * r`
+/// (one product per cell; the same field value). A last unpaired row is dropped.
 ///
-/// Returns the input unchanged when its height is 0 or 1.
+/// Returns the input unchanged when its height is 0 or 1 (or its width 0).
 pub fn fold_mle_evals_rm<EF: Field>(mat: RowMajorMatrix<EF>, r: EF) -> RowMajorMatrix<EF> {
     let width = mat.width;
+    if width == 0 {
+        return mat;
+    }
     let height = mat.values.len() / width;
     if height <= 1 {
         return mat;
+    }
+    let new_height = height / 2;
+    let mut values = EF::zero_vec(new_height * width);
+    let src = &mat.values[..2 * new_height * width];
+    let fold_row = |(out, pair): (&mut [EF], &[EF])| {
+        let (row0, row1) = pair.split_at(width);
+        for ((o, &a), &b) in out.iter_mut().zip(row0).zip(row1) {
+            *o = a + (b - a) * r;
+        }
+    };
+    if values.len() < FOLD_SERIAL_CELLS {
+        values
+            .chunks_exact_mut(width)
+            .zip(src.chunks_exact(2 * width))
+            .for_each(fold_row);
+    } else {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "parallel")] {
+                values
+                    .par_chunks_exact_mut(width)
+                    .zip(src.par_chunks_exact(2 * width))
+                    .with_min_len(FOLD_TASK_CELLS.div_ceil(width))
+                    .for_each(fold_row);
+            } else {
+                values
+                    .chunks_exact_mut(width)
+                    .zip(src.chunks_exact(2 * width))
+                    .for_each(fold_row);
+            }
+        }
+    }
+    RowMajorMatrix::new(values, width)
+}
+
+/// The original fold, kept for `OPENVM_METAL_CHECK=1` and as the reference of
+/// [`fold_mle_evals_rm`].
+pub fn fold_mle_evals_rm_reference<EF: Field>(
+    mat: &RowMajorMatrix<EF>,
+    r: EF,
+) -> RowMajorMatrix<EF> {
+    let width = mat.width;
+    let height = mat.values.len() / width;
+    if height <= 1 {
+        return mat.clone();
     }
     let new_height = height / 2;
     let one_minus_r = EF::ONE - r;
@@ -39,12 +93,14 @@ pub fn fold_mle_evals_rm<EF: Field>(mat: RowMajorMatrix<EF>, r: EF) -> RowMajorM
     RowMajorMatrix::new(values, width)
 }
 
-/// Batch version of [`fold_mle_evals_rm`]: folds each matrix independently.
+/// Batch version of [`fold_mle_evals_rm`]: folds each matrix independently (in parallel).
 pub fn batch_fold_mle_evals_rm<EF: Field>(
     mats: Vec<RowMajorMatrix<EF>>,
     r: EF,
 ) -> Vec<RowMajorMatrix<EF>> {
-    mats.into_iter().map(|m| fold_mle_evals_rm(m, r)).collect()
+    mats.into_par_iter()
+        .map(|m| fold_mle_evals_rm(m, r))
+        .collect()
 }
 
 /// RowMajor-native version of
@@ -213,6 +269,27 @@ mod tests {
         assert_eq!(folded.values.len(), 1);
         let expected = a * (F::ONE - r) + b * r;
         assert_eq!(folded.values[0], expected);
+    }
+
+    #[test]
+    fn test_fold_mle_evals_rm_matches_reference() {
+        let r = F::from_u32(0x1234_5678);
+        let mut seed = 7u32;
+        for width in [1, 3, 7, 64, 300] {
+            for height in [0usize, 1, 2, 3, 5, 8, 64, 1 << 9] {
+                let values = (0..width * height)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        F::from_u32(seed >> 1)
+                    })
+                    .collect::<Vec<_>>();
+                let mat = RowMajorMatrix::new(values, width);
+                let got = fold_mle_evals_rm(mat.clone(), r);
+                let want = fold_mle_evals_rm_reference(&mat, r);
+                assert_eq!(got.width, want.width, "{width} x {height}");
+                assert_eq!(got.values, want.values, "{width} x {height}");
+            }
+        }
     }
 
     #[test]

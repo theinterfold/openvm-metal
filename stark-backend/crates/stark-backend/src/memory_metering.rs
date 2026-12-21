@@ -20,6 +20,11 @@ pub const GKR_MEMORY_OVERHEAD: usize = 256 << 20;
 /// Minimum fractional-GKR work-buffer length in `Frac<EF>` entries.
 pub const GKR_MIN_WORK_BUFFER_LEN: usize = 1 << 22;
 
+/// openvm-metal: interaction rows per `2^l_skip` the meter may not count. The prover lifts every
+/// nonempty trace to at least `2^l_skip` rows; the metered counts pad only to a power of two. This
+/// assumes the short traces of a segment have fewer than 2^12 interactions per row in total.
+pub const METAL_GKR_LIFT_SLACK_ROWS: usize = 1 << 12;
+
 /// Fixed WHIR opening scratch not proportional to the stacked height.
 pub const WHIR_MEMORY_OVERHEAD: usize = 64 << 20;
 
@@ -78,7 +83,8 @@ pub struct ProvingMemoryEstimate {
     pub batch_constraint: usize,
     /// Fractional-GKR buffers plus fixed GKR-phase overhead.
     pub gkr: usize,
-    /// WHIR opening working set that coexists with the RS code matrix.
+    /// WHIR opening working set that coexists with the RS code matrix (with Metal Merkle trees,
+    /// the larger of it and the GPU trace-commit tree).
     pub whir: usize,
     /// Peak among secondary phases, excluding cached main trace data.
     pub secondary_peak: usize,
@@ -109,6 +115,14 @@ pub struct ProvingMemoryConfig {
     pub cache_rs_code_matrix: bool,
     /// Whether the batch-MLE scratch budget is reduced by the resident `mat_eval` buffers.
     pub zerocheck_save_memory: bool,
+    /// openvm-metal: whether large GKRs run on the Apple GPU (CPU engines with Metal on). The
+    /// Metal GKR holds more memory than the CUDA kernels this model was made for.
+    pub metal_gkr: bool,
+    /// openvm-metal: whether large Merkle trees are built on the Apple GPU.
+    pub metal_merkle: bool,
+    /// openvm-metal: whether the RS encodings, WHIR codewords (with their Merkle trees) and the
+    /// WHIR MLE conversion run on the Apple GPU.
+    pub metal_ntt: bool,
 }
 
 impl ProvingMemoryConfig {
@@ -146,6 +160,9 @@ impl ProvingMemoryConfig {
             cache_stacked_matrix,
             cache_rs_code_matrix,
             zerocheck_save_memory,
+            metal_gkr: false,
+            metal_merkle: false,
+            metal_ntt: false,
         }
     }
 
@@ -261,6 +278,21 @@ impl ProvingMemoryConfig {
     /// tmp_block_sums = logical_len / 256 * leaf_bytes
     /// gkr            = leaves + work_buffer + tmp_block_sums + GKR_MEMORY_OVERHEAD (256 MiB)
     /// ```
+    ///
+    /// With `metal_gkr`, the input is a pooled buffer of the full power-of-two length of the
+    /// lifted count, the tree holds as many fractions again, and three eq buffers hold 7/8 of that
+    /// length in extension values:
+    ///
+    /// ```text
+    /// metal_len = 2^ceil_log2(real_len + 1 + METAL_GKR_LIFT_SLACK_ROWS * 2^l_skip)
+    /// gkr       = 2 * metal_len * leaf_bytes + 7/8 * metal_len * leaf_bytes / 2
+    ///             + GKR_MEMORY_OVERHEAD
+    /// ```
+    ///
+    /// The Metal input builder adds no term. It writes into the pooled input before the tree exists.
+    /// At most one trace view is alive, and a staging copy is at most the input size; it is gone
+    /// before the CPU rows are built. Those unstacked rows belong only to the traces left to the
+    /// CPU, a subset of what the CPU builder holds beside an input-sized layer.
     #[inline]
     pub fn gkr_memory_bytes(&self, interaction_cells: usize) -> usize {
         if interaction_cells == 0 {
@@ -268,6 +300,13 @@ impl ProvingMemoryConfig {
         }
         let leaf_bytes = 2 * self.extension_degree * self.base_field_size;
         let logical_len = (interaction_cells + 1).next_power_of_two();
+        if self.metal_gkr {
+            let lift_slack = METAL_GKR_LIFT_SLACK_ROWS << self.l_skip;
+            let metal_len = (interaction_cells + 1 + lift_slack).next_power_of_two();
+            let ef_bytes = leaf_bytes / 2;
+            let eq = (metal_len / 2 + metal_len / 4 + metal_len / 8) * ef_bytes;
+            return 2 * metal_len * leaf_bytes + eq + GKR_MEMORY_OVERHEAD;
+        }
         let leaves = interaction_cells * leaf_bytes;
         let work_buffer = max(logical_len / 16, GKR_MIN_WORK_BUFFER_LEN) * leaf_bytes;
         let tmp_block_sums = logical_len / 256 * leaf_bytes;
@@ -282,13 +321,79 @@ impl ProvingMemoryConfig {
     /// g_codeword      = D_EF * sizeof(F) * codeword_height / 2
     /// g_tree          = 2 * digest_size * codeword_height / 2^(k_whir + 1)
     /// ```
+    ///
+    /// With `metal_merkle`, the GPU builds the `g` tree from a staging copy of `g_codeword` and
+    /// first holds all of its layers: `g_codeword + 2 * digest_size * codeword_height / 2` more.
+    /// With `metal_ntt`, the GPU codeword takes the place of the staging copy (the NTT's two pass
+    /// buffers, before the host codeword exists, fit in the same bytes).
     #[inline]
     pub fn whir_memory_bytes(&self) -> usize {
         let codeword_height = 1usize << (self.log_stacked_height + self.log_blowup);
         let commit_tree = 2 * self.digest_size * (codeword_height >> self.k_whir);
         let g_codeword = self.extension_degree * self.base_field_size * (codeword_height >> 1);
         let g_tree = 2 * self.digest_size * (codeword_height >> (self.k_whir + 1));
-        commit_tree + g_codeword + g_tree + WHIR_MEMORY_OVERHEAD
+        let metal_g_tree = if self.metal_merkle || self.metal_ntt {
+            g_codeword + 2 * self.digest_size * (codeword_height >> 1)
+        } else {
+            0
+        };
+        commit_tree + g_codeword + g_tree + metal_g_tree + WHIR_MEMORY_OVERHEAD
+    }
+
+    /// openvm-metal: the trace-commit tree on the GPU, which also coexists with the RS code
+    /// matrix: a staging copy of that matrix (it is not page-aligned) and every tree layer.
+    ///
+    /// ```text
+    /// digests      = 2 * digest_size * codeword_height
+    /// metal_commit = rs_code_matrix + digests   (0 without metal_merkle or metal_ntt)
+    /// ```
+    ///
+    /// With `metal_ntt` the GPU also encodes. It first holds a staging copy of the stacked matrix
+    /// and two pass buffers of the codeword size (before the host code matrix exists), then one
+    /// codeword buffer and the tree layers while the host copies the codeword out (as above),
+    /// then the GPU layers and the host's `commit_tree` (no more than the step before):
+    ///
+    /// ```text
+    /// stacked      = rs_code_matrix / 2^log_blowup
+    /// metal_commit = rs_code_matrix + max(stacked, digests)
+    /// ```
+    ///
+    /// For stacked widths up to `2 * digest_size * 2^log_blowup / sizeof(F)` (32 for BabyBear
+    /// with `log_blowup = 1`) this is the Merkle-only value, so it does not move segment
+    /// boundaries.
+    #[inline]
+    pub fn metal_commit_memory_bytes(&self, rs_code_matrix: usize) -> usize {
+        let codeword_height = 1usize << (self.log_stacked_height + self.log_blowup);
+        let digests = 2 * self.digest_size * codeword_height;
+        if self.metal_ntt {
+            let stacked = rs_code_matrix >> self.log_blowup;
+            return rs_code_matrix + max(stacked, digests);
+        }
+        if !self.metal_merkle {
+            return 0;
+        }
+        rs_code_matrix + digests
+    }
+
+    /// openvm-metal: the WHIR MLE conversion on the GPU, which coexists with the RS code matrix
+    /// and the commit tree: staging copies of the stacked matrices (not page-aligned) and the
+    /// batched polynomial on the GPU and on the host.
+    ///
+    /// ```text
+    /// stacked_height = 2^log_stacked_height
+    /// metal_mle      = commit_tree + rs_code_matrix / 2^log_blowup
+    ///                  + 2 * D_EF * sizeof(F) * stacked_height + WHIR_MEMORY_OVERHEAD
+    ///                  (0 without metal_ntt)
+    /// ```
+    #[inline]
+    pub fn metal_mle_memory_bytes(&self, rs_code_matrix: usize) -> usize {
+        if !self.metal_ntt {
+            return 0;
+        }
+        let codeword_height = 1usize << (self.log_stacked_height + self.log_blowup);
+        let commit_tree = 2 * self.digest_size * (codeword_height >> self.k_whir);
+        let poly = (self.extension_degree * self.base_field_size) << self.log_stacked_height;
+        commit_tree + (rs_code_matrix >> self.log_blowup) + 2 * poly + WHIR_MEMORY_OVERHEAD
     }
 
     /// Convert main trace cells and interaction cells to proving memory bytes.
@@ -300,7 +405,8 @@ impl ProvingMemoryConfig {
     /// rs_code_matrix   = rs_code_matrix_memory_bytes(main_cells)
     /// batch_constraint = batch-constraint phase peak
     /// gkr              = GKR phase peak
-    /// whir             = WHIR working set that coexists with rs_code_matrix
+    /// whir             = max(WHIR working set, metal_commit, metal_mle), each coexisting with
+    ///                    rs_code_matrix
     /// ```
     ///
     /// Cached RS code matrix:
@@ -323,7 +429,15 @@ impl ProvingMemoryConfig {
 
         let batch_constraint = self.batch_constraint_memory_bytes(counts);
         let gkr = self.gkr_memory_bytes(counts.interaction_cells);
-        let whir = self.whir_memory_bytes();
+        // openvm-metal: the GPU commit and the GPU MLE conversion are other working sets beside
+        // the RS code matrix.
+        let whir = max(
+            self.whir_memory_bytes(),
+            max(
+                self.metal_commit_memory_bytes(rs_code_matrix),
+                self.metal_mle_memory_bytes(rs_code_matrix),
+            ),
+        );
 
         let batch_or_gkr = max(batch_constraint, gkr);
         let secondary_peak = if self.cache_rs_code_matrix {
@@ -458,5 +572,47 @@ mod tests {
             + WHIR_MEMORY_OVERHEAD;
         assert_eq!(config.whir_memory_bytes(), expected_whir);
         assert_eq!(with_stacked.whir, expected_whir);
+    }
+
+    #[test]
+    fn metal_ntt_working_sets() {
+        let mut config = test_memory_config();
+        let counts = ProvingMemoryCounts::new(10, 20, 5, 0);
+        let plain = config.estimate(counts);
+        assert_eq!(config.metal_commit_memory_bytes(plain.rs_code_matrix), 0);
+        assert_eq!(config.metal_mle_memory_bytes(plain.rs_code_matrix), 0);
+
+        config.metal_ntt = true;
+        let metal = config.estimate(counts);
+        let rs = metal.rs_code_matrix;
+        let codeword_height = 1usize << (config.log_stacked_height + config.log_blowup);
+        let digests = 2 * config.digest_size * codeword_height;
+        let stacked = rs >> config.log_blowup;
+        let commit = rs + max(stacked, digests);
+        assert_eq!(config.metal_commit_memory_bytes(rs), commit);
+        let poly = config.extension_degree
+            * config.base_field_size
+            * (1usize << config.log_stacked_height);
+        let commit_tree = 2 * config.digest_size * (codeword_height >> config.k_whir);
+        let mle = commit_tree + stacked + 2 * poly + WHIR_MEMORY_OVERHEAD;
+        assert_eq!(config.metal_mle_memory_bytes(rs), mle);
+        // The GPU g codeword counts like the staging copy of the Merkle-only path.
+        let g_codeword = config.extension_degree * config.base_field_size * (codeword_height >> 1);
+        let g_extra = g_codeword + 2 * config.digest_size * (codeword_height >> 1);
+        assert_eq!(config.whir_memory_bytes(), plain.whir + g_extra);
+        assert_eq!(metal.whir, max(plain.whir + g_extra, max(commit, mle)));
+
+        // Up to the width where the staging copy outgrows the digests, the commit working set is
+        // the Merkle-only one.
+        let merkle_only = ProvingMemoryConfig {
+            metal_merkle: true,
+            metal_ntt: false,
+            ..config
+        };
+        let narrow = (1usize << config.log_stacked_height) * 8 * config.base_field_size;
+        assert_eq!(
+            config.metal_commit_memory_bytes(narrow << config.log_blowup),
+            merkle_only.metal_commit_memory_bytes(narrow << config.log_blowup)
+        );
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "openvm-metal-common"
+description = "Metal (Apple GPU) runtime and BabyBear kernels for the OpenVM CPU backend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"

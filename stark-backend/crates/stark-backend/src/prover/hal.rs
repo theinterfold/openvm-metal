@@ -77,6 +77,12 @@ pub trait ProverDevice<PB: ProverBackend, TS>:
     type DeviceCtx: Clone + Send + Sync;
 
     fn device_ctx(&self) -> &Self::DeviceCtx;
+
+    /// openvm-metal: the protocol config, for the `OPENVM_VERIFY_EACH` self-check. `None` turns
+    /// the check off for this device.
+    fn protocol_config(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Provides functionality for committing to a batch of trace matrices, possibly of different

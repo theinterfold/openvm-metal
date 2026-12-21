@@ -30,6 +30,8 @@ use crate::{
 mod cpu;
 mod evaluator;
 pub mod fractional_sumcheck_gkr;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) mod metal_gkr;
 mod single;
 
 pub use cpu::LogupZerocheckCpu;

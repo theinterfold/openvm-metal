@@ -2,16 +2,58 @@
 // the Merkle hashing the OpenVM CPU backend builds from it (PaddingFreeSponge<16, 8, 8> for rows,
 // TruncatedPermutation<2, 8, 16> for inner nodes).
 //
-// The round constants and the internal diagonal come from the host (Plonky3's own tables, in
-// Montgomery form), so this file holds no constants that could drift from the CPU code.
+// The round constants come from the host (Plonky3's own tables, in Montgomery form). The internal
+// diagonal is fixed by Plonky3's BabyBear width-16 definition and is applied with shifts and
+// additions in p2_internal_layer; poseidon2_matches_plonky3 checks it against the CPU code.
 
 struct P2Consts {
     uint rc_initial[4][16];
     uint rc_internal[13];
     uint rc_terminal[4][16];
-    // The internal layer is s -> 1 * sum(s) + diag * s.
+    // Unused by the kernels: the internal diagonal is hard-wired in p2_internal_layer. The field
+    // stays so the host struct (and its layout) does not change.
     uint diag[16];
 };
+
+// x * 2^-k mod P for 1 <= k <= 27. With x = hi * 2^k + lo, x * 2^-k = hi + lo * 2^-k, and since
+// P - 1 = 15 * 2^27, lo * 2^-k = -15 * lo * 2^(27 - k) mod P. Montgomery form is linear, so this
+// applies to the stored words directly.
+inline uint bb_div_pow2(uint x, uint k) {
+    uint lo = x & ((1u << k) - 1u);
+    return bb_sub(x >> k, ((lo << 4) - lo) << (27u - k));
+}
+
+inline uint bb_dbl(uint x) {
+    return bb_add(x, x);
+}
+
+// The internal layer s -> sum(s) + diag * s for Plonky3's BabyBear width-16 diagonal
+// [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/2^8, 1/4, 1/8, 1/2^27, -1/2^8, -1/16, -1/2^27],
+// without general multiplications.
+inline void p2_internal_layer(thread uint* s, uint sum) {
+    uint d2 = bb_dbl(s[2]);
+    uint d4 = bb_dbl(s[4]);
+    uint d5 = bb_dbl(bb_dbl(s[5]));
+    uint d7 = bb_add(bb_dbl(s[7]), s[7]);
+    uint d8 = bb_dbl(bb_dbl(s[8]));
+    uint t0 = bb_dbl(s[0]);
+    s[0] = bb_sub(sum, t0);
+    s[1] = bb_add(sum, s[1]);
+    s[2] = bb_add(sum, d2);
+    s[3] = bb_add(sum, bb_div_pow2(s[3], 1));
+    s[4] = bb_add(sum, bb_add(d4, s[4]));
+    s[5] = bb_add(sum, d5);
+    s[6] = bb_sub(sum, bb_div_pow2(s[6], 1));
+    s[7] = bb_sub(sum, d7);
+    s[8] = bb_sub(sum, d8);
+    s[9] = bb_add(sum, bb_div_pow2(s[9], 8));
+    s[10] = bb_add(sum, bb_div_pow2(s[10], 2));
+    s[11] = bb_add(sum, bb_div_pow2(s[11], 3));
+    s[12] = bb_add(sum, bb_div_pow2(s[12], 27));
+    s[13] = bb_sub(sum, bb_div_pow2(s[13], 8));
+    s[14] = bb_sub(sum, bb_div_pow2(s[14], 4));
+    s[15] = bb_sub(sum, bb_div_pow2(s[15], 27));
+}
 
 inline uint bb_pow7(uint x) {
     uint x2 = bb_mul(x, x);
@@ -68,9 +110,7 @@ inline void p2_permute(thread uint* s, constant P2Consts& c) {
         for (uint i = 1; i < 16; i++) {
             sum = bb_add(sum, s[i]);
         }
-        for (uint i = 0; i < 16; i++) {
-            s[i] = bb_add(sum, bb_mul(c.diag[i], s[i]));
-        }
+        p2_internal_layer(s, sum);
     }
     for (uint r = 0; r < 4; r++) {
         p2_external_round(s, c.rc_terminal[r]);
@@ -105,7 +145,19 @@ kernel void p2_hash_rows(const device uint* rows [[buffer(0)]],
     const device uint* row = rows + (ulong)gid * prm.width;
     uint s[16];
     for (uint i = 0; i < 16; i++) s[i] = 0;
-    for (uint start = 0; start < prm.width; start += 8) {
+    uint start = 0;
+    if ((prm.width & 3u) == 0u) {
+        // Rows start on 16-byte boundaries: read full blocks as vectors.
+        const device uint4* row4 = (const device uint4*)row;
+        for (; start + 8 <= prm.width; start += 8) {
+            uint4 lo = row4[start >> 2];
+            uint4 hi = row4[(start >> 2) + 1];
+            s[0] = lo.x; s[1] = lo.y; s[2] = lo.z; s[3] = lo.w;
+            s[4] = hi.x; s[5] = hi.y; s[6] = hi.z; s[7] = hi.w;
+            p2_permute(s, c);
+        }
+    }
+    for (; start < prm.width; start += 8) {
         uint end = min(start + 8, prm.width);
         for (uint i = start; i < end; i++) s[i - start] = row[i];
         p2_permute(s, c);

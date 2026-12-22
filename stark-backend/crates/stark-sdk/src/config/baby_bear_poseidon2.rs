@@ -201,7 +201,25 @@ mod cpu_engine {
             }
         }
 
+        fn pow_sponge_input(&self) -> Option<([BabyBear; WIDTH], usize)> {
+            // The witness is observed after the buffered inputs, which the next permutation
+            // overwrites into the state.
+            let mut state = self.inner.sponge_state;
+            let slot = self.inner.input_buffer.len();
+            state[..slot].copy_from_slice(&self.inner.input_buffer);
+            Some((state, slot))
+        }
+
         fn grind(&mut self, bits: usize) -> BabyBear {
+            if bits != 0 {
+                if let Some(witness) = openvm_stark_backend::transcript::grind_on_gpu::<
+                    BabyBearPoseidon2Config,
+                    Self,
+                >(self, bits)
+                {
+                    return witness;
+                }
+            }
             openvm_stark_backend::p3_challenger::GrindingChallenger::grind(&mut self.inner, bits)
         }
     }

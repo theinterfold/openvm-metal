@@ -6,6 +6,8 @@
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod gkr_input;
 #[cfg(all(feature = "metal", target_os = "macos"))]
+mod grind;
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod merkle;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod ntt;
@@ -53,6 +55,9 @@ pub struct MetalStats {
     /// groups, the trace values), and Metal failures there.
     pub stacked_gpu: u64,
     pub stacked_fallback: u64,
+    /// Proof-of-work grinds the GPU searched, and Metal failures there.
+    pub grind_gpu: u64,
+    pub grind_fallback: u64,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -79,6 +84,10 @@ static WHIR_FALLBACK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STACKED_GPU: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 static STACKED_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static GRIND_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static GRIND_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// The counters since the process started; all zero without Metal.
 pub fn stats() -> MetalStats {
@@ -97,6 +106,8 @@ pub fn stats() -> MetalStats {
             whir_fallback: WHIR_FALLBACK.load(Relaxed),
             stacked_gpu: STACKED_GPU.load(Relaxed),
             stacked_fallback: STACKED_FALLBACK.load(Relaxed),
+            grind_gpu: GRIND_GPU.load(Relaxed),
+            grind_fallback: GRIND_FALLBACK.load(Relaxed),
         }
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -115,6 +126,7 @@ pub(crate) enum Path {
     Ntt,
     Whir,
     Stacked,
+    Grind,
 }
 
 /// Records a Metal failure of `what` on `path`; the caller then runs the CPU code.
@@ -128,6 +140,7 @@ pub(crate) fn fallback(path: Path, what: &str, error: &dyn std::fmt::Display) {
         Path::Ntt => &NTT_FALLBACK,
         Path::Whir => &WHIR_FALLBACK,
         Path::Stacked => &STACKED_FALLBACK,
+        Path::Grind => &GRIND_FALLBACK,
     };
     counter.fetch_add(1, Relaxed);
 }
@@ -176,6 +189,8 @@ pub enum FailPoint {
     /// Only the WHIR resident sumcheck state: the evaluation form runs (the batched MLE and the
     /// `w` updates may still use the GPU).
     WhirState = 14,
+    /// The proof-of-work search on the GPU.
+    Grind = 15,
 }
 
 /// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.
@@ -653,6 +668,27 @@ pub fn poseidon2_permute<F: Copy + Send + Sync + 'static>(states: &mut [[F; 16]]
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
         let _ = states;
+        None
+    }
+}
+
+/// Searches the smallest proof-of-work witness for a BabyBear Poseidon2 duplex sponge on the GPU.
+///
+/// `state` is the sponge state the next permutation starts from, with the witness going into
+/// `state[slot]` (`slot < 8`, the number of values observed since the last permutation): the witness
+/// is accepted when word 7 of the permuted state has `bits` zero low bits in canonical form. The
+/// result is the smallest canonical witness with that property. `None` when Metal is off, `F` is
+/// not BabyBear, `bits` is below the size where the GPU is faster than the CPU, or the GPU failed
+/// (then counted as a fallback); the caller then grinds on the CPU. The caller must check the
+/// witness through its transcript: the GPU search assumes Plonky3's default width-16 permutation.
+pub fn grind_babybear<F: Copy + 'static>(state: &[F; 16], slot: usize, bits: usize) -> Option<F> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        grind::search(state, slot, bits)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (state, slot, bits);
         None
     }
 }

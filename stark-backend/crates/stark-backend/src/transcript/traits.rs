@@ -68,6 +68,13 @@ where
         self.sample_bits(bits) == 0
     }
 
+    /// For a width-16, rate-8 Poseidon2 duplex sponge over BabyBear: the permutation input of the
+    /// next witness check and the rate slot the witness goes into, so a GPU can search witnesses
+    /// (see [`grind_on_gpu`]). `None` for any other transcript.
+    fn pow_sponge_input(&self) -> Option<([SC::F; 16], usize)> {
+        None
+    }
+
     /// Finds a proof-of-work witness `w` such that [`Self::check_witness`]`(bits, w)` holds, by
     /// brute force over the base field.
     #[instrument(name = "grind_pow", skip_all)]
@@ -78,6 +85,9 @@ where
         if bits == 0 {
             return SC::F::ZERO;
         }
+        if let Some(witness) = grind_on_gpu::<SC, Self>(self, bits) {
+            return witness;
+        }
 
         let witness = (0..SC::F::ORDER_U64)
             .into_par_iter()
@@ -87,6 +97,41 @@ where
         assert!(self.check_witness(bits, witness));
         witness
     }
+}
+
+/// Searches a proof-of-work witness on the GPU (openvm-metal) for a transcript that exposes its
+/// permutation input through [`FiatShamirTranscript::pow_sponge_input`]. The witness is the
+/// smallest one and is checked with [`FiatShamirTranscript::check_witness`] on a copy of the
+/// transcript; only then does `transcript` advance past it. `None` leaves `transcript` untouched
+/// and means the caller grinds on the CPU: Metal is off, the transcript is not a BabyBear
+/// Poseidon2 sponge, `bits` is too small for the GPU, or the GPU failed or found a witness the
+/// transcript rejects.
+pub fn grind_on_gpu<SC, T>(transcript: &mut T, bits: usize) -> Option<SC::F>
+where
+    SC: StarkProtocolConfig,
+    T: FiatShamirTranscript<SC>,
+{
+    let (state, slot) = transcript.pow_sponge_input()?;
+    let witness = crate::prover::metal::grind_babybear(&state, slot, bits)?;
+    let mut probe = transcript.clone();
+    if !probe.check_witness(bits, witness) {
+        tracing::warn!("openvm-metal: the GPU proof-of-work witness is rejected, using the CPU");
+        return None;
+    }
+    if crate::prover::metal::check_enabled() {
+        // OPENVM_METAL_CHECK=1: no smaller witness is accepted.
+        let w = witness.as_canonical_u64();
+        assert!(
+            (0..w).into_par_iter().all(|x| {
+                !transcript
+                    .clone()
+                    .check_witness(bits, PrimeCharacteristicRing::from_u64(x))
+            }),
+            "openvm-metal: the GPU proof-of-work witness is not the smallest"
+        );
+    }
+    *transcript = probe;
+    Some(witness)
 }
 
 pub trait TranscriptHistory {

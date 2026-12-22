@@ -111,6 +111,7 @@ mod mac {
             + d.merkle_fallback
             + d.whir_fallback
             + d.stacked_fallback
+            + d.grind_fallback
             + d.gkr_fallback
             + d.gkr_input_fallback;
         println!("GPU fallbacks to the CPU: {fallbacks}");
@@ -170,6 +171,8 @@ mod mac {
             whir_fallback: b.whir_fallback - a.whir_fallback,
             stacked_gpu: b.stacked_gpu - a.stacked_gpu,
             stacked_fallback: b.stacked_fallback - a.stacked_fallback,
+            grind_gpu: b.grind_gpu - a.grind_gpu,
+            grind_fallback: b.grind_fallback - a.grind_fallback,
         }
     }
 }

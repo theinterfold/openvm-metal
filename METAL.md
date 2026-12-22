@@ -80,7 +80,31 @@ Proving several segments at once in one process also helps with Metal on: the CP
 | This fork, `OPENVM_METAL=1` | 3 | 1.21 s | 14.9 min | 22 GB |
 | This fork, `OPENVM_METAL=1` | 4 | 1.16 s | 14.2 min | 26 GB |
 
-Wall time per segment includes trace generation and proving. On this segment work, four Metal workers are about 3.4× faster than four upstream workers. Most of the gain over one worker comes with the second. The same exclusions apply: metering, aggregation of 740 rather than 407 segments, and the wrapper. In a separate four-worker run, each of the 24 segment proofs passed the verifier against the application verifying key. That check does not cover the links between segments.
+Wall time per segment includes trace generation and proving, because the pipeline overlaps preflight execution and trace generation with proving. On this segment work, four Metal workers are about 3.4× faster than four upstream workers. Most of the gain over one worker comes with the second. The same exclusions apply: metering, aggregation of 740 rather than 407 segments, and the wrapper. In a separate four-worker run, each of the 24 segment proofs passed the verifier against the application verifying key. That check does not cover the links between segments.
+
+#### End to end with the production worker
+
+The production worker proved the CRISP guest end to end: application proof, leaf and internal aggregation, root proof and Halo2 EVM proof. It then checked the EVM proof, the application identity and the journal. It was built twice from the same source, on upstream stark-backend v2.0.1 and on this fork, and ran once per build on the 3-ballot fixture. It proves segments one after another and aggregates sequentially. Load average was 22–32.
+
+| Stage | Upstream | This fork, `OPENVM_METAL=1` |
+| --- | ---: | ---: |
+| Application proof (metering and every segment) | 78.3 min | 27.5 min |
+| Aggregation (leaf, internal and root) | 10.9 min | 7.5 min |
+| Halo2 EVM proof | 1.2 min | 1.2 min |
+| **Total** | **90.4 min** | **36.2 min** |
+| Peak RSS | 36.6 GB | 41.6 GB |
+
+End to end, Metal was **2.5×** faster. Both runs produced a seal that the worker verified. The seals differ because the segment boundaries differ. Aggregation of 740 segments with Metal still took less time than aggregation of 407 segments on the CPU.
+
+#### Where more time can come from
+
+These are untested estimates:
+
+- **Parallel segments.** The worker runs metering, preflight execution, trace generation and proving for each segment in turn. With Metal, a segment takes about 2.2 s this way, against 1.30 s of proving alone. A producer that executes and generates traces while 2–4 workers prove would bring the application proof close to the pipeline's 1.16–1.25 s per segment, about 15 minutes instead of 27.5.
+- **Parallel leaf aggregation.** Leaf proofs are independent but are proved one at a time. The internal layers still depend on the layer below.
+- **Larger segments with Metal.** The segment memory budget is a prover setting; changing it left the application verifying key unchanged in our check. A larger budget with Metal on would bring the segment count back toward 407. That means fewer per-segment costs, less aggregation and larger GPU batches. Trace height limits still apply.
+- **Constraint and LogUp evaluation on the GPU.** The CPU still evaluates constraints and interactions and folds rows. In upstream this stage is about two thirds of a segment proof. The compiled register tape in `logup_zerocheck/program.rs` is straight-line code, so it could map to a kernel with one thread per row.
+- **Leaf fan-in.** `num_children_leaf` sets how many segments each leaf proof covers. The SDK uses the aggregation tree configuration to fix the root proof's trace heights, so changing it probably changes the root and EVM keys. Check key equality before using it.
 
 A single-threaded check (`RAYON_NUM_THREADS=1`) on segment 0 compared the fork with upstream. The application verifying key was byte-identical in all three modes. With Metal off, the segment proof was byte-identical to upstream. With Metal on, the segment boundaries differ, so the proof cannot be compared byte for byte. The stock v2.0.1 CPU verifier accepted it against the same verifying key and rejected a copy with one changed byte.
 

@@ -96,14 +96,35 @@ The production worker proved the CRISP guest end to end: application proof, leaf
 
 End to end, Metal was **2.5×** faster. Both runs produced a seal that the worker verified. The seals differ because the segment boundaries differ. Aggregation of 740 segments with Metal still took less time than aggregation of 407 segments on the CPU.
 
+#### Parallel worker and larger segments
+
+A variant of the worker changed only how it schedules work. One producer runs metering, preflight execution and trace generation in order, while N workers prove segments. The leaf aggregation layer is proved by N threads. The internal layers, root, Halo2 proof and final checks are unchanged. The segment memory budget is a prover setting. With 16 GiB and 32 GiB budgets, the worker's `check` still matched the application VM commitment, which covers the application verifying key, and the aggregation key.
+
+First, the budget alone. With Metal on, the first eight segments at each budget ran twice, in opposite order. Load average was 26–36.
+
+| Budget | Segments in the guest | Proving per segment | Trace generation per segment | Segment work, estimated | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 GiB | 740 | 1.48 s | 0.29 s | 21.7 min | 11 GB |
+| 16 GiB | 349 | 2.32 s | 0.46 s | 16.1 min | 16 GB |
+| 32 GiB | 171 | 3.89 s | 0.83 s | 13.5 min | 25 GB |
+
+Then end to end with the production worker on the 3-ballot fixture, all with Metal on. Each run verified the EVM proof, the application identity and the journal. Load average was 25–39.
+
+| Worker | Application proof | Aggregation | Halo2 EVM proof | Total | Peak RSS | Peak memory footprint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential, 8 GiB (table above) | 27.5 min | 7.5 min | 1.2 min | 36.2 min | 41.6 GB | — |
+| Parallel, 8 GiB, 4 workers | 12.6 min | 5.0 min | 1.1 min | 18.7 min | 41.0 GB | 43.8 GB |
+| Parallel, 32 GiB, 1 worker | 12.5 min | 2.2 min | 1.1 min | 15.8 min | 40.9 GB | 49.5 GB |
+| Parallel, 32 GiB, 4 workers | 9.7 min | 1.7 min | 1.1 min | **12.5 min** | 79.5 GB | 142 GB |
+
+With 32 GiB segments and four workers, the full proof took 12.5 minutes, against 90.4 minutes for the upstream worker. Part of this gain is not specific to Metal. Scheduling and segment size would also speed up a CPU worker, and that combination was not measured. Four upstream workers were about 3.4× slower than four Metal workers on segment work (see above). Watch the 142 GB peak memory footprint on smaller machines.
+
 #### Where more time can come from
 
 These are untested estimates:
 
-- **Parallel segments.** The worker runs metering, preflight execution, trace generation and proving for each segment in turn. With Metal, a segment takes about 2.2 s this way, against 1.30 s of proving alone. A producer that executes and generates traces while 2–4 workers prove would bring the application proof close to the pipeline's 1.16–1.25 s per segment, about 15 minutes instead of 27.5.
-- **Parallel leaf aggregation.** Leaf proofs are independent but are proved one at a time. The internal layers still depend on the layer below.
-- **Larger segments with Metal.** The segment memory budget is a prover setting. With 16 GiB and 32 GiB budgets, the worker's `check` still matched the application VM commitment, which covers the application verifying key, and the aggregation key. No proof was made at those budgets. A larger budget with Metal on would bring the segment count back toward 407. That means fewer per-segment costs, less aggregation and larger GPU batches. Trace height limits still apply.
 - **Constraint and LogUp evaluation on the GPU.** The CPU still evaluates constraints and interactions and folds rows. In upstream this stage is about two thirds of a segment proof. The compiled register tape in `logup_zerocheck/program.rs` is straight-line code, so it could map to a kernel with one thread per row.
+- **Producer throughput.** Metering runs before any proof starts, and one thread does preflight execution and trace generation for every segment. With more workers or larger guests, that thread may limit throughput.
 - **Leaf fan-in.** `num_children_leaf` sets how many segments each leaf proof covers. The SDK uses the aggregation tree configuration to fix the root proof's trace heights, so changing it probably changes the root and EVM keys. Check key equality before using it.
 
 A single-threaded check (`RAYON_NUM_THREADS=1`) on segment 0 compared the fork with upstream. The application verifying key was byte-identical in all three modes. With Metal off, the segment proof was byte-identical to upstream. With Metal on, the segment boundaries differ, so the proof cannot be compared byte for byte. The stock v2.0.1 CPU verifier accepted it against the same verifying key and rejected a copy with one changed byte.

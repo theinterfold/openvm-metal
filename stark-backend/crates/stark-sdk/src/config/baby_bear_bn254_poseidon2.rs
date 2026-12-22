@@ -32,8 +32,8 @@ pub use p3_bn254::Bn254 as Bn254Scalar;
 use p3_field::{extension::BinomialExtensionField, Field, PrimeField};
 
 use super::bn254_poseidon2::{
-    default_bn254_poseidon2_width2, default_bn254_poseidon2_width3, Poseidon2Bn254Width2,
-    Poseidon2Bn254Width3,
+    bn254_poseidon2_params, default_bn254_poseidon2_width2, default_bn254_poseidon2_width3,
+    Poseidon2Bn254Width2, Poseidon2Bn254Width3,
 };
 
 /// Width of the Poseidon2 sponge permutation (leaf hashing & transcript).
@@ -154,7 +154,11 @@ impl BabyBearBn254Poseidon2Config {
     pub fn default_from_params(params: SystemParams) -> Self {
         let hash_perm = default_bn254_poseidon2_width3();
         let compress_perm = default_bn254_poseidon2_width2();
-        Self::new_from_perms(params, hash_perm, compress_perm)
+        let mut config = Self::new_from_perms(params, hash_perm, compress_perm);
+        // The default permutations' constants are known, so a prover may run this hasher on
+        // another device.
+        config.hasher = config.hasher.with_bn254_poseidon2(bn254_poseidon2_params());
+        config
     }
 }
 
@@ -230,6 +234,11 @@ mod cpu_engine {
 
         fn new(params: SystemParams) -> Self {
             let config = BabyBearBn254Poseidon2Config::default_from_params(params);
+            // The transcript is built on the default width-3 permutation: a GPU may search
+            // proof-of-work witnesses with its constants.
+            openvm_stark_backend::prover::metal::register_bn254_transcript_perm(
+                &bn254_poseidon2_params().width3,
+            );
             Self {
                 device: CpuDevice::new(config),
                 _transcript: PhantomData,

@@ -29,7 +29,7 @@ use openvm_stark_backend::{
         error::LogupZerocheckError,
         fractional_sumcheck_gkr::{fractional_sumcheck_input, Frac, GkrInputEvals},
         metal::{self, LogupTrace},
-        poly::{eq_sharp_uni_poly, evals_eq_hypercubes},
+        poly::eq_sharp_uni_poly,
         stacked_pcs::StackedLayout,
         sumcheck::sumcheck_round0_deg,
         AirProvingContext, DeviceMultiStarkProvingKey, MatrixDimensions, ProverBackend,
@@ -52,6 +52,8 @@ use crate::backend::CpuBackend;
 #[doc(hidden)]
 pub mod fused;
 mod program;
+#[doc(hidden)]
+pub mod testing;
 
 // ============================================================================
 // Batch DFT helpers for row-major sumcheck
@@ -144,18 +146,108 @@ fn extract_and_dft_blocks<F: TwoAdicField>(
     (sels_cosets, mat_cosets)
 }
 
+/// One trace's MLE-round values: the zerocheck evaluations and the numerator and denominator.
+type TraceEval<EF> = (Vec<EF>, [Vec<EF>; 2]);
+
+/// One trace's round-0 sums before the post-processing: `(q, [numer, denom])`.
+type RawRound0<EF> = (UnivariatePoly<EF>, [UnivariatePoly<EF>; 2]);
+
+/// One folded matrix, row-major (a CPU matrix) or column-major (a block the GPU folded).
+#[derive(Clone, Copy)]
+pub(crate) struct EfMat<'a, EF> {
+    values: &'a [EF],
+    width: usize,
+    col_major: bool,
+}
+
+impl<'a, EF: Field> EfMat<'a, EF> {
+    fn row_major(m: &'a RowMajorMatrix<EF>) -> Self {
+        Self {
+            values: &m.values,
+            width: m.width,
+            col_major: false,
+        }
+    }
+
+    /// The views of a GPU block, in order.
+    fn from_block(block: &metal::GpuBlock<'a, EF>) -> Vec<Self> {
+        let mut col = 0;
+        block
+            .widths
+            .iter()
+            .map(|&width| {
+                let values = &block.values[col * block.num_x..(col + width) * block.num_x];
+                col += width;
+                Self {
+                    values,
+                    width,
+                    col_major: true,
+                }
+            })
+            .collect()
+    }
+
+    fn rows(&self) -> usize {
+        self.values.len() / self.width
+    }
+
+    #[inline]
+    fn at(&self, row: usize, col: usize) -> EF {
+        if self.col_major {
+            self.values[col * self.rows() + row]
+        } else {
+            self.values[row * self.width + col]
+        }
+    }
+
+    fn to_row_major(&self) -> RowMajorMatrix<EF> {
+        let rows = self.rows();
+        let mut values = EF::zero_vec(rows * self.width);
+        for r in 0..rows {
+            for c in 0..self.width {
+                values[r * self.width + c] = self.at(r, c);
+            }
+        }
+        RowMajorMatrix::new(values, self.width)
+    }
+}
+
+/// The weights of the PLE fold at `r`: `w[z] = (r^N - 1) / N * omega^z / (r - omega^z)` with
+/// `N = 2^l_skip` (barycentric interpolation, as in p3-interpolation).
+fn ple_weights<F, EF>(l_skip: usize, r: EF) -> Vec<EF>
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F> + TwoAdicField,
+{
+    let skip_sz = 1usize << l_skip;
+    let omega = F::two_adic_generator(l_skip);
+    let omega_pows: Vec<F> = omega.powers().take(skip_sz).collect_vec();
+    let denoms: Vec<EF> = omega_pows
+        .iter()
+        .map(|&x_i| r - EF::from(x_i))
+        .collect_vec();
+    let inv_denoms = batch_multiplicative_inverse(&denoms);
+    let scaling_factor = (r.exp_power_of_2(l_skip) - EF::ONE) * EF::from_usize(skip_sz).inverse();
+    omega_pows
+        .iter()
+        .zip(&inv_denoms)
+        .map(|(&sg, &diff_inv)| diff_inv * sg * scaling_factor)
+        .collect_vec()
+}
+
 /// Fold PLE evaluations directly from row-major data, avoiding the O(n*m) transpose.
 ///
-/// Barycentric interpolation: for each column j,
-///   result[j] = scaling_factor * sum_i (col_scale[i] * mat[row_i, j])
+/// Barycentric interpolation with the weights `w` of [`ple_weights`]: for each column j,
+///   result[j] = sum_z w[z] * mat[row_z, j]
 ///
 /// Since rows are contiguous in row-major layout, this is a weighted sum of rows
-/// — extremely cache-friendly compared to column-major interpolation.
+/// — extremely cache-friendly compared to column-major interpolation. Every task writes its
+/// rows of one preallocated output.
 fn fold_ple_evals_rowmajor<F, EF>(
     l_skip: usize,
     rm: &RowMajorMatrix<F>,
     is_rot: bool,
-    r: EF,
+    w: &[EF],
 ) -> RowMajorMatrix<EF>
 where
     F: TwoAdicField,
@@ -168,50 +260,147 @@ where
     let new_height = lifted_height >> l_skip;
     let offset = usize::from(is_rot);
 
-    // Precompute barycentric weights (same as in p3-interpolation)
-    let omega = F::two_adic_generator(l_skip);
-    let omega_pows: Vec<F> = omega.powers().take(skip_sz).collect_vec();
-    let denoms: Vec<EF> = omega_pows
-        .iter()
-        .map(|&x_i| r - EF::from(x_i))
-        .collect_vec();
-    let inv_denoms = batch_multiplicative_inverse(&denoms);
-
-    // col_scale[i] = omega^i / (r - omega^i)
-    let col_scale: Vec<EF> = omega_pows
-        .iter()
-        .zip(&inv_denoms)
-        .map(|(&sg, &diff_inv)| diff_inv * sg)
-        .collect_vec();
-
-    // scaling_factor = (r^N - 1) / N where N = 2^l_skip
-    let r_pow_n = r.exp_power_of_2(l_skip);
-    let scaling_factor = (r_pow_n - EF::ONE) * EF::from_usize(skip_sz).inverse();
-
     // Output is row-major: values[x * width + col] for each (x, col)
-    let values: Vec<EF> = (0..new_height)
-        .into_par_iter()
-        .flat_map(|x| {
-            // For this x-point, compute weighted sum of 2^l_skip rows
-            let mut result = vec![EF::ZERO; width];
-            for z in 0..skip_sz {
-                let row_idx = ((x << l_skip) + z + offset) % height;
-                let row_start = row_idx * width;
-                let row = &rm.values[row_start..row_start + width];
-                let w = col_scale[z];
-                for (j, &val) in row.iter().enumerate() {
-                    result[j] += w * val;
-                }
+    let mut values = EF::zero_vec(new_height * width);
+    let fold_row = |(x, result): (usize, &mut [EF])| {
+        // For this x-point, compute weighted sum of 2^l_skip rows
+        for z in 0..skip_sz {
+            let row_idx = ((x << l_skip) + z + offset) % height;
+            let row_start = row_idx * width;
+            let row = &rm.values[row_start..row_start + width];
+            let w = w[z];
+            for (r, &val) in result.iter_mut().zip(row) {
+                *r += w * val;
             }
-            // Apply scaling factor
-            for v in &mut result {
-                *v *= scaling_factor;
-            }
-            result
-        })
-        .collect();
-
+        }
+    };
+    if new_height <= 1 {
+        values
+            .chunks_exact_mut(width)
+            .enumerate()
+            .for_each(fold_row);
+    } else {
+        values
+            .par_chunks_exact_mut(width)
+            .enumerate()
+            .for_each(fold_row);
+    }
     RowMajorMatrix::new(values, width)
+}
+
+/// The three selector columns of a trace, folded: `is_first` is nonzero only in the first row,
+/// `is_last` only in the last row, and `is_transition = 1 - is_last` (a fold of the constant 1
+/// is 1). The PLE fold takes their weighted sums over the first and the last block; each MLE
+/// round scales them by `1 - r` and `r`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sels<EF> {
+    first: EF,
+    last: EF,
+}
+
+impl<EF: Field> Sels<EF> {
+    /// The PLE fold of the selectors of a trace of `2^(l_skip + n)` rows (lifted to `2^l_skip`
+    /// rows if shorter), with the weights `w` of [`ple_weights`].
+    fn fold_ple(l_skip: usize, n: isize, w: &[EF]) -> Self {
+        let height = 1usize << l_skip.checked_add_signed(n).unwrap();
+        let l = 1usize << l_skip;
+        let n_blocks = height.max(l) >> l_skip;
+        let sum = |x: usize, target: usize| {
+            (0..l)
+                .filter(|z| (x * l + z) % height == target)
+                .fold(EF::ZERO, |acc, z| acc + w[z])
+        };
+        Self {
+            first: sum(0, 0),
+            last: sum(n_blocks - 1, height - 1),
+        }
+    }
+
+    /// One MLE round on a matrix of height at least 2.
+    fn fold(&mut self, r: EF) {
+        self.first *= EF::ONE - r;
+        self.last *= r;
+    }
+
+    /// Rows `2y` and `2y + 1` of selector column `s` in a matrix of `2 * num_y` rows.
+    fn pair(&self, s: usize, y: usize, num_y: usize) -> (EF, EF) {
+        let in_last_pair = y + 1 == num_y;
+        match s {
+            0 => (if y == 0 { self.first } else { EF::ZERO }, EF::ZERO),
+            1 => (
+                EF::ONE,
+                if in_last_pair {
+                    EF::ONE - self.last
+                } else {
+                    EF::ONE
+                },
+            ),
+            _ => (EF::ZERO, if in_last_pair { self.last } else { EF::ZERO }),
+        }
+    }
+
+    /// The single row of height 1: `[is_first, is_transition, is_last]`.
+    fn row(&self) -> [EF; 3] {
+        [self.first, EF::ONE - self.last, self.last]
+    }
+
+    /// The selector matrix of `rows >= 1` rows (row-major, 3 columns).
+    fn matrix(&self, rows: usize) -> RowMajorMatrix<EF> {
+        let mut vals = EF::zero_vec(3 * rows);
+        for row in vals.chunks_exact_mut(3) {
+            row[1] = EF::ONE;
+        }
+        vals[0] = self.first;
+        vals[3 * (rows - 1) + 1] = EF::ONE - self.last;
+        vals[3 * (rows - 1) + 2] = self.last;
+        RowMajorMatrix::new(vals, 3)
+    }
+}
+
+/// The unfolded selector matrix of a trace with `n = log_height - l_skip`: each row is
+/// `[is_first, is_transition, is_last]`, over `max(height, 2^l_skip)` rows.
+fn selector_matrix<F: Field>(l_skip: usize, n: isize) -> RowMajorMatrix<F> {
+    let log_height = l_skip.checked_add_signed(n).unwrap();
+    let height = 1 << log_height;
+    let lifted_height = height.max(1 << l_skip);
+    let mut vals = F::zero_vec(3 * lifted_height);
+    for i in 0..lifted_height {
+        let row_in_period = i % height;
+        vals[i * 3] = F::from_bool(row_in_period == 0); // is_first
+        vals[i * 3 + 1] = F::from_bool(row_in_period != height - 1); // is_transition
+        vals[i * 3 + 2] = F::from_bool(row_in_period == height - 1); // is_last
+    }
+    RowMajorMatrix::new(vals, 3)
+}
+
+/// Eq tree of `evals_eq_hypercubes` over `xi.iter().rev()` (`2^(k+1) - 1` weights, level `i` at
+/// offset `2^i - 1`); the large levels are built in parallel.
+fn eq_tree<EF: Field>(xi: &[EF]) -> Vec<EF> {
+    let mut out = EF::zero_vec((2usize << xi.len()) - 1);
+    out[0] = EF::ONE;
+    for (i, &x) in xi.iter().rev().enumerate() {
+        let (lo, hi) = out.split_at_mut((1 << (i + 1)) - 1);
+        let prev = &lo[(1 << i) - 1..];
+        let next = &mut hi[..2 << i];
+        let one_minus_x = EF::ONE - x;
+        let step = |(pair, &p): (&mut [EF], &EF)| {
+            pair[0] = p * one_minus_x;
+            pair[1] = p * x;
+        };
+        if i < 12 {
+            next.chunks_exact_mut(2).zip(prev).for_each(step);
+        } else {
+            next.par_chunks_exact_mut(2)
+                .zip(prev.par_iter())
+                .for_each(step);
+        }
+    }
+    out
+}
+
+/// Level `level` (`2^level` weights) of an eq tree.
+fn tree_level<EF>(tree: &[EF], level: usize) -> &[EF] {
+    &tree[(1 << level) - 1..(2 << level) - 1]
 }
 
 /// Run the round-0 sumcheck using batch DFT from row-major data.
@@ -844,11 +1033,22 @@ pub(crate) struct LogupZerocheckRowMajor<'a, SC: StarkProtocolConfig> {
 
     pub xi: Vec<SC::EF>,
     lambda_pows: Vec<SC::EF>,
-    eq_xi_per_trace: Vec<Vec<SC::EF>>,
+    /// The eq trees (layout of `evals_eq_hypercubes`), indexed by `n_lift`. Traces of one height
+    /// share a tree; entries of heights no trace has stay empty. The MLE rounds read level
+    /// `n_lift - round` and need no truncation.
+    eq_trees: Vec<Vec<SC::EF>>,
     eq_3b_per_trace: Vec<Vec<SC::EF>>,
-    sels_per_trace_base: Vec<RowMajorMatrix<SC::F>>,
+    /// The folded matrices of the traces on the CPU (the GPU ones are empty until handed off;
+    /// `OPENVM_METAL_CHECK=1` keeps a CPU copy of every trace).
     pub mat_evals_per_trace: Vec<Vec<RowMajorMatrix<SC::EF>>>,
-    pub sels_per_trace: Vec<RowMajorMatrix<SC::EF>>,
+    pub sels_per_trace: Vec<Sels<SC::EF>>,
+    /// The traces folded on the GPU, and which of them still live there.
+    gpu: Option<metal::ZerocheckGpu<SC::EF>>,
+    on_gpu: Vec<bool>,
+    /// Per trace: the points the GPU evaluates and the constant terms the host adds.
+    gpu_eval: Vec<Option<(usize, [SC::EF; 3])>>,
+    /// `r_0, r_1, ..`: lets the CPU rebuild the folded traces if the GPU fails.
+    r_history: Vec<SC::EF>,
     pub(crate) zerocheck_tilde_evals: Vec<SC::EF>,
     pub(crate) logup_tilde_evals: Vec<[SC::EF; 2]>,
 
@@ -1000,9 +1200,12 @@ where
             eval_helpers,
             xi: vec![],
             lambda_pows: vec![],
-            sels_per_trace_base: vec![],
-            eq_xi_per_trace: vec![],
+            eq_trees: vec![],
             eq_3b_per_trace: vec![],
+            gpu: None,
+            on_gpu: vec![],
+            gpu_eval: vec![],
+            r_history: vec![],
             mat_evals_per_trace: vec![],
             sels_per_trace: vec![],
             zerocheck_tilde_evals,
@@ -1023,38 +1226,16 @@ where
     ) -> Vec<UnivariatePoly<SC::EF>> {
         self.round0_setup(lambda);
         let l_skip = self.l_skip;
+        let raws = self.round0_raw(ctx);
         let per_trace = self
             .eval_helpers
             .par_iter()
+            .zip(raws)
             .enumerate()
-            .map(|(trace_idx, helper)| {
+            .map(|(trace_idx, (helper, (q, [mut numer, denom])))| {
                 let trace_ctx = &ctx.per_trace[trace_idx].1;
                 let log_height = log2_strict_usize(trace_ctx.height());
-                let n_lift = log_height.saturating_sub(l_skip);
-                let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
-                let eq_3bs = &self.eq_3b_per_trace[trace_idx];
                 let d = helper.constraint_degree as usize;
-                let parts = helper
-                    .preprocessed_trace
-                    .into_iter()
-                    .chain(trace_ctx.cached_mains.iter().map(|cd| &cd.trace))
-                    .chain(iter::once(&trace_ctx.common_main))
-                    .collect_vec();
-                let fused_polys = helper.program.as_ref().and_then(|prog| {
-                    fused::round0_trace(
-                        prog,
-                        l_skip,
-                        &parts,
-                        eq_xi,
-                        d,
-                        &self.lambda_pows,
-                        eq_3bs,
-                        &self.beta_pows,
-                    )
-                });
-                fused::count_round0(fused_polys.is_some());
-                let (q, [mut numer, denom]) =
-                    fused_polys.unwrap_or_else(|| self.round0_trace_original(ctx, trace_idx));
                 let zerocheck = if d == 0 {
                     UnivariatePoly::new(vec![])
                 } else {
@@ -1111,6 +1292,128 @@ where
         polys
     }
 
+    /// Every trace's round-0 sums `(q, [numer, denom])`: the GPU for the large traces it takes
+    /// (while the CPU does the others), the fused pass or the original code for the rest.
+    fn round0_raw(&self, ctx: &ProvingContext<CpuBackend<SC>>) -> Vec<RawRound0<SC::EF>> {
+        let l_skip = self.l_skip;
+        let cpu = |trace_idx: usize| -> RawRound0<SC::EF> {
+            let helper = &self.eval_helpers[trace_idx];
+            let trace_ctx = &ctx.per_trace[trace_idx].1;
+            let n_lift = log2_strict_usize(trace_ctx.height()).saturating_sub(l_skip);
+            let eq_xi = self.eq_level(n_lift, n_lift);
+            let eq_3bs = &self.eq_3b_per_trace[trace_idx];
+            let d = helper.constraint_degree as usize;
+            let parts = helper
+                .preprocessed_trace
+                .into_iter()
+                .chain(trace_ctx.cached_mains.iter().map(|cd| &cd.trace))
+                .chain(iter::once(&trace_ctx.common_main))
+                .collect_vec();
+            let fused_polys = helper.program.as_ref().and_then(|prog| {
+                fused::round0_trace(
+                    prog,
+                    l_skip,
+                    &parts,
+                    eq_xi,
+                    d,
+                    &self.lambda_pows,
+                    eq_3bs,
+                    &self.beta_pows,
+                )
+            });
+            fused::count_round0(fused_polys.is_some());
+            fused_polys.unwrap_or_else(|| self.round0_trace_original(ctx, trace_idx))
+        };
+        let num_traces = self.eval_helpers.len();
+
+        // Large traces with a compiled program: the GPU, with its tables from the program.
+        let min_rows = metal::zerocheck_min_rows();
+        let (gpu_in, finish): (Vec<_>, Vec<_>) = (0..num_traces)
+            .map(|t| {
+                let helper = &self.eval_helpers[t];
+                let trace_ctx = &ctx.per_trace[t].1;
+                let height = MatrixDimensions::height(&trace_ctx.common_main);
+                let prog = helper.program.as_ref().filter(|_| height >= min_rows);
+                let parts = helper
+                    .preprocessed_trace
+                    .into_iter()
+                    .chain(trace_ctx.cached_mains.iter().map(|cd| &cd.trace))
+                    .chain(iter::once(&trace_ctx.common_main))
+                    .collect_vec();
+                let widths = parts.iter().map(|m| m.width).collect_vec();
+                let built = prog.and_then(|prog| {
+                    fused::round0_gpu_program(
+                        prog,
+                        l_skip,
+                        &widths,
+                        height,
+                        helper.constraint_degree as usize,
+                        &self.lambda_pows,
+                        &self.eq_3b_per_trace[t],
+                        &self.beta_pows,
+                    )
+                });
+                match built {
+                    Some((program, finish)) => {
+                        let n_lift = log2_strict_usize(height).saturating_sub(l_skip);
+                        let trace = metal::Round0Trace {
+                            parts: parts
+                                .iter()
+                                .map(|m| (m.values.as_slice(), m.width))
+                                .collect(),
+                            height,
+                            eq: self.eq_level(n_lift, n_lift),
+                            program,
+                        };
+                        (Some(trace), Some(finish))
+                    }
+                    None => (None, None),
+                }
+            })
+            .unzip();
+        let tried = gpu_in.iter().map(Option::is_some).collect_vec();
+        if !tried.contains(&true) {
+            return (0..num_traces).into_par_iter().map(cpu).collect();
+        }
+        let (gpu_out, mut raws) = std::thread::scope(|scope| {
+            let job = scope.spawn(|| metal::zerocheck_round0(&gpu_in));
+            let raws = (0..num_traces)
+                .into_par_iter()
+                .map(|t| (!tried[t]).then(|| cpu(t)))
+                .collect::<Vec<_>>();
+            (job.join().expect("the GPU round 0 does not panic"), raws)
+        });
+        // The traces the GPU took are finished here; the ones it declined or failed on run on
+        // the CPU now.
+        let l = 1usize << l_skip;
+        let declined = (0..num_traces)
+            .filter(|&t| tried[t] && gpu_out[t].is_none())
+            .collect_vec();
+        for t in (0..num_traces).filter(|&t| tried[t]) {
+            let (Some(acc), Some(f)) = (&gpu_out[t], &finish[t]) else {
+                continue;
+            };
+            fused::count_round0(true);
+            raws[t] = Some(fused::round0_finish::<SC::F, SC::EF>(
+                l_skip,
+                self.eval_helpers[t].constraint_degree as usize,
+                f.n_zc,
+                f.n_lu,
+                f.has_logup,
+                f.consts,
+                |c, z, kind| acc[(c * l + z) * 3 + kind],
+            ));
+        }
+        let redo = declined
+            .into_par_iter()
+            .map(|t| (t, cpu(t)))
+            .collect::<Vec<_>>();
+        for (t, raw) in redo {
+            raws[t] = Some(raw);
+        }
+        raws.into_iter().map(|raw| raw.unwrap()).collect()
+    }
+
     /// The challenge-dependent tables of round 0 (as the original code computes them).
     fn round0_setup(&mut self, lambda: SC::EF) {
         let n_logup = self.n_logup;
@@ -1145,34 +1448,28 @@ where
             })
             .collect::<Vec<_>>();
 
-        self.eq_xi_per_trace = self
-            .n_per_trace
-            .par_iter()
-            .map(|&n| {
-                let n_lift = n.max(0) as usize;
-                evals_eq_hypercubes(n_lift, xi[l_skip..l_skip + n_lift].iter().rev())
-            })
-            .collect();
-
-        self.sels_per_trace_base = self
+        // One tree per distinct height.
+        let mut n_lifts = self
             .n_per_trace
             .iter()
-            .map(|&n| {
-                let log_height = l_skip.checked_add_signed(n).unwrap();
-                let height = 1 << log_height;
-                let lifted_height = height.max(1 << l_skip);
-                // Row-major: each row is [is_first, is_transition, is_last]
-                let mut vals = SC::F::zero_vec(3 * lifted_height);
-                for i in 0..lifted_height {
-                    let row_in_period = i % height;
-                    vals[i * 3] = SC::F::from_bool(row_in_period == 0); // is_first
-                    vals[i * 3 + 1] = SC::F::from_bool(row_in_period != height - 1); // is_transition
-                    vals[i * 3 + 2] = SC::F::from_bool(row_in_period == height - 1);
-                    // is_last
-                }
-                RowMajorMatrix::new(vals, 3)
-            })
+            .map(|&n| n.max(0) as usize)
             .collect_vec();
+        n_lifts.sort_unstable();
+        n_lifts.dedup();
+        let built = n_lifts
+            .par_iter()
+            .map(|&n| (n, eq_tree(&xi[l_skip..l_skip + n])))
+            .collect::<Vec<_>>();
+        let mut trees = vec![vec![]; n_lifts.last().map_or(0, |&n| n + 1)];
+        for (n, tree) in built {
+            trees[n] = tree;
+        }
+        self.eq_trees = trees;
+    }
+
+    /// Level `level` of the eq tree of height `n_lift` (`2^level` weights).
+    fn eq_level(&self, n_lift: usize, level: usize) -> &[SC::EF] {
+        &self.eq_trees[n_lift][(1 << level) - 1..(2 << level) - 1]
     }
 
     /// One trace's round-0 sums by the original code, before the zerocheck post-processing and
@@ -1187,8 +1484,8 @@ where
         let trace_ctx = &ctx.per_trace[trace_idx].1;
         let n_lift = log2_strict_usize(trace_ctx.height()).saturating_sub(l_skip);
         let rm_mats = helper.view_mats_rowmaj(trace_ctx);
-        let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
-        let sels_cm = &self.sels_per_trace_base[trace_idx];
+        let eq_xi = self.eq_level(n_lift, n_lift);
+        let sels_cm = &selector_matrix::<SC::F>(l_skip, self.n_per_trace[trace_idx]);
         let constraint_deg = helper.constraint_degree as usize;
         let q = if constraint_deg == 0 {
             UnivariatePoly::new(vec![])
@@ -1230,65 +1527,12 @@ where
         ctx: &ProvingContext<CpuBackend<SC>>,
         lambda: SC::EF,
     ) -> Vec<UnivariatePoly<SC::EF>> {
-        let n_logup = self.n_logup;
+        self.round0_setup(lambda);
         let l_skip = self.l_skip;
-        let xi = &self.xi;
-        self.lambda_pows = lambda.powers().take(self.max_num_constraints).collect_vec();
-
-        self.eq_3b_per_trace = self
-            .eval_helpers
-            .par_iter()
-            .zip(&self.n_per_trace)
-            .enumerate()
-            .map(|(trace_idx, (helper, &n))| {
-                let n_lift = n.max(0) as usize;
-                if helper.interactions.is_empty() {
-                    return vec![];
-                }
-                let mut b_vec = vec![SC::F::ZERO; n_logup - n_lift];
-                (0..helper.interactions.len())
-                    .map(|i| {
-                        let stacked_idx =
-                            self.interactions_layout.get(trace_idx, i).unwrap().row_idx;
-                        debug_assert!(stacked_idx.trailing_zeros() as usize >= n_lift + l_skip);
-                        let mut b_int = stacked_idx >> (l_skip + n_lift);
-                        for b in &mut b_vec {
-                            *b = SC::F::from_bool(b_int & 1 == 1);
-                            b_int >>= 1;
-                        }
-                        eval_eq_mle(&xi[l_skip + n_lift..l_skip + n_logup], &b_vec)
-                    })
-                    .collect_vec()
-            })
-            .collect::<Vec<_>>();
-
-        self.eq_xi_per_trace = self
-            .n_per_trace
-            .par_iter()
-            .map(|&n| {
-                let n_lift = n.max(0) as usize;
-                evals_eq_hypercubes(n_lift, xi[l_skip..l_skip + n_lift].iter().rev())
-            })
-            .collect();
-
-        self.sels_per_trace_base = self
+        let sels_base = self
             .n_per_trace
             .iter()
-            .map(|&n| {
-                let log_height = l_skip.checked_add_signed(n).unwrap();
-                let height = 1 << log_height;
-                let lifted_height = height.max(1 << l_skip);
-                // Row-major: each row is [is_first, is_transition, is_last]
-                let mut vals = SC::F::zero_vec(3 * lifted_height);
-                for i in 0..lifted_height {
-                    let row_in_period = i % height;
-                    vals[i * 3] = SC::F::from_bool(row_in_period == 0); // is_first
-                    vals[i * 3 + 1] = SC::F::from_bool(row_in_period != height - 1); // is_transition
-                    vals[i * 3 + 2] = SC::F::from_bool(row_in_period == height - 1);
-                    // is_last
-                }
-                RowMajorMatrix::new(vals, 3)
-            })
+            .map(|&n| selector_matrix::<SC::F>(l_skip, n))
             .collect_vec();
 
         // Zerocheck round 0 — uses batch DFT from row-major data
@@ -1300,8 +1544,8 @@ where
                 let trace_ctx = &ctx.per_trace[trace_idx].1;
                 let n_lift = log2_strict_usize(trace_ctx.height()).saturating_sub(l_skip);
                 let rm_mats = helper.view_mats_rowmaj(trace_ctx);
-                let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
-                let sels_cm = &self.sels_per_trace_base[trace_idx];
+                let eq_xi = self.eq_level(n_lift, n_lift);
+                let sels_cm = &sels_base[trace_idx];
 
                 let constraint_deg = helper.constraint_degree as usize;
                 if constraint_deg == 0 {
@@ -1351,9 +1595,9 @@ where
                 let log_height = log2_strict_usize(trace_ctx.height());
                 let n_lift = log_height.saturating_sub(l_skip);
                 let rm_mats = helper.view_mats_rowmaj(trace_ctx);
-                let eq_xi = &self.eq_xi_per_trace[trace_idx][(1 << n_lift) - 1..(2 << n_lift) - 1];
+                let eq_xi = self.eq_level(n_lift, n_lift);
                 let eq_3bs = &self.eq_3b_per_trace[trace_idx];
-                let sels_cm = &self.sels_per_trace_base[trace_idx];
+                let sels_cm = &sels_base[trace_idx];
                 let norm_factor_denom = 1 << l_skip.saturating_sub(log_height);
                 let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
 
@@ -1385,37 +1629,104 @@ where
     /// avoiding the O(n*m) transpose to col-major (saves ~3s for keccakf).
     pub fn fold_ple_evals(&mut self, ctx: &ProvingContext<CpuBackend<SC>>, r_0: SC::EF) {
         let l_skip = self.l_skip;
+        let check = metal::check_enabled();
+        let weights = ple_weights::<SC::F, SC::EF>(l_skip, r_0);
+        self.r_history = vec![r_0];
+        // Large traces with a compiled program: folded on the GPU into column-major buffers.
+        let mut gpu_eval = vec![None; self.eval_helpers.len()];
+        let gpu_in: Vec<Option<metal::ZcTrace<'_, SC::F, SC::EF>>> =
+            zip(&self.eval_helpers, &ctx.per_trace)
+                .enumerate()
+                .map(|(t, (helper, (_, trace_ctx)))| {
+                    let prog = helper.program.as_ref()?;
+                    let mats = helper.view_mats_rowmaj(trace_ctx);
+                    let widths = mats.iter().map(|(rm, _)| rm.width).collect_vec();
+                    let program = fused::gpu_program(
+                        prog,
+                        helper.needs_next,
+                        &widths,
+                        self.constraint_degree,
+                        &self.lambda_pows,
+                        &self.eq_3b_per_trace[t],
+                        &self.beta_pows,
+                    )
+                    .map(|(program, consts)| {
+                        gpu_eval[t] = Some((program.n_x, consts));
+                        program
+                    });
+                    Some(metal::ZcTrace {
+                        mats: mats
+                            .into_iter()
+                            .map(|(rm, rot)| metal::ZcMat {
+                                values: &rm.values,
+                                width: rm.width,
+                                rot,
+                            })
+                            .collect(),
+                        height: MatrixDimensions::height(&trace_ctx.common_main),
+                        program,
+                    })
+                })
+                .collect();
+        self.gpu = metal::zerocheck_fold_ple(l_skip, &gpu_in, &weights, &self.eq_trees);
+        drop(gpu_in);
+        self.gpu_eval = gpu_eval;
+        self.on_gpu = (0..self.eval_helpers.len())
+            .map(|t| self.gpu.as_ref().is_some_and(|g| g.is_resident(t)))
+            .collect();
+        let on_gpu = &self.on_gpu;
         self.mat_evals_per_trace = self
             .eval_helpers
             .par_iter()
             .zip(ctx.per_trace.par_iter())
-            .map(|(helper, (_, trace_ctx))| {
+            .enumerate()
+            .map(|(t, (helper, (_, trace_ctx)))| {
+                if on_gpu[t] && !check {
+                    return vec![];
+                }
                 let rm_mats = helper.view_mats_rowmaj(trace_ctx);
                 rm_mats
                     .into_iter()
-                    .map(|(rm, is_rot)| fold_ple_evals_rowmajor(l_skip, rm, is_rot, r_0))
+                    .map(|(rm, is_rot)| fold_ple_evals_rowmajor(l_skip, rm, is_rot, &weights))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        self.sels_per_trace = take(&mut self.sels_per_trace_base)
+        if check {
+            for t in (0..on_gpu.len()).filter(|&t| on_gpu[t]) {
+                self.check_gpu_trace(t, "PLE fold");
+            }
+        }
+        self.sels_per_trace = self
+            .n_per_trace
             .iter()
-            .map(|rm| fold_ple_evals_rowmajor(l_skip, rm, false, r_0))
+            .map(|&n| Sels::fold_ple(l_skip, n, &weights))
             .collect();
+        if metal::check_enabled() {
+            for (&n, sels) in zip(&self.n_per_trace, &self.sels_per_trace) {
+                let base = selector_matrix::<SC::F>(l_skip, n);
+                let want = fold_ple_evals_rowmajor(l_skip, &base, false, &weights);
+                assert!(
+                    want.values == sels.matrix(want.values.len() / 3).values,
+                    "fold_ple_check: closed-form selectors differ"
+                );
+            }
+        }
         let eq_r0 = eval_eq_uni(l_skip, self.xi[0], r_0);
         let eq_sharp_r0 = eval_eq_sharp_uni(&self.omega_skip_pows, &self.xi[..l_skip], r_0);
         self.eq_ns.push(eq_r0);
         self.eq_sharp_ns.push(eq_sharp_r0);
-        self.eq_xi_per_trace.iter_mut().for_each(|eq| {
-            if eq.len() > 1 {
-                eq.truncate(eq.len() / 2);
-            }
-        });
+        self.handoff_small(ctx, 0);
     }
 
     /// The MLE-round evaluations: the fused pass ([`fused`]) for every trace it accepts, the
     /// original code for the rest. `OPENVM_METAL_CHECK=1` compares them, and the tail values,
     /// with [`Self::sumcheck_polys_eval_reference`].
-    pub fn sumcheck_polys_eval(&mut self, round: usize, r_prev: SC::EF) -> Vec<Vec<SC::EF>> {
+    pub fn sumcheck_polys_eval(
+        &mut self,
+        ctx: &ProvingContext<CpuBackend<SC>>,
+        round: usize,
+        r_prev: SC::EF,
+    ) -> Vec<Vec<SC::EF>> {
         let check = metal::check_enabled().then(|| {
             let tilde = (
                 self.zerocheck_tilde_evals.clone(),
@@ -1430,24 +1741,123 @@ where
             (reference, after)
         });
         let sp_deg = self.constraint_degree;
+        let num_traces = self.on_gpu.len();
+        // Traces the GPU evaluates (the CPU evaluates the others meanwhile).
+        let gpu_mode = self.gpu.as_ref().is_some_and(|gpu| gpu.eval_ready());
+        let on_gpu = (0..num_traces)
+            .map(|t| gpu_mode && self.on_gpu[t] && self.gpu_eval[t].is_some())
+            .collect_vec();
+        let per_trace = if on_gpu.contains(&true) {
+            let mut gpu = self.gpu.take().unwrap();
+            let sels = self
+                .sels_per_trace
+                .iter()
+                .map(|s| [s.first, s.last])
+                .collect_vec();
+            let (out, mut per_trace) = std::thread::scope(|scope| {
+                let job = scope.spawn(|| gpu.eval_round(&sels));
+                let cpu = self.eval_cpu_pass(round, r_prev, &on_gpu);
+                (job.join().expect("the GPU round does not panic"), cpu)
+            });
+            self.gpu = Some(gpu);
+            match out {
+                Ok(mut sums) => {
+                    for t in (0..num_traces).filter(|&t| on_gpu[t]) {
+                        let (n_x, consts) = self.gpu_eval[t].unwrap();
+                        let sums = sums[t].take().expect("the GPU evaluated the trace");
+                        let [zc, mut numer, denom] =
+                            fused::mle_finish::<SC::F, SC::EF>(n_x, sp_deg, consts, |x, kind| {
+                                sums[x][kind]
+                            });
+                        fused::count_mle(true);
+                        per_trace[t] = if self.eval_helpers[t].interactions.is_empty() {
+                            (zc, [vec![SC::EF::ZERO; sp_deg], vec![SC::EF::ZERO; sp_deg]])
+                        } else {
+                            let norm_factor_denom = 1 << (-self.n_per_trace[t]).max(0);
+                            let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
+                            for p in &mut numer {
+                                *p *= norm_factor;
+                            }
+                            (zc, [numer, denom])
+                        };
+                    }
+                }
+                Err(_) => {
+                    self.rebuild_on_cpu(ctx);
+                    let mut redo = self.eval_cpu_pass(
+                        round,
+                        r_prev,
+                        &on_gpu.iter().map(|&g| !g).collect_vec(),
+                    );
+                    for t in (0..num_traces).filter(|&t| on_gpu[t]) {
+                        per_trace[t] = take(&mut redo[t]);
+                    }
+                }
+            }
+            per_trace
+        } else {
+            self.eval_cpu_pass(round, r_prev, &on_gpu)
+        };
+        let mut logups = Vec::with_capacity(2 * per_trace.len());
+        let mut zerochecks = Vec::with_capacity(per_trace.len());
+        for (zc, logup) in per_trace {
+            logups.extend(logup);
+            zerochecks.push(zc);
+        }
+        let evals: Vec<Vec<SC::EF>> = logups.into_iter().chain(zerochecks).collect();
+        if let Some((reference, (zc_tilde, logup_tilde))) = check {
+            assert!(
+                evals == reference,
+                "logup_zerocheck_mle_check: round {round} evaluations differ"
+            );
+            assert!(
+                self.zerocheck_tilde_evals == zc_tilde && self.logup_tilde_evals == logup_tilde,
+                "logup_zerocheck_mle_check: round {round} tail values differ"
+            );
+        }
+        evals
+    }
+
+    /// The CPU evaluation of one round for the traces with `skip[t] == false` (the others give
+    /// empty values), on the CPU matrices or, for a GPU trace, the GPU's columns.
+    fn eval_cpu_pass(
+        &mut self,
+        round: usize,
+        r_prev: SC::EF,
+        skip: &[bool],
+    ) -> Vec<TraceEval<SC::EF>> {
+        let sp_deg = self.constraint_degree;
         let eq_r_acc = self.eq_ns.last().copied();
         let eq_sharp_r_acc = self.eq_sharp_ns.last().copied();
         let lambda_pows = &self.lambda_pows;
         let beta_pows = &self.beta_pows;
-        let per_trace = izip!(
+        let eq_trees = &self.eq_trees;
+        let blocks = (0..self.on_gpu.len())
+            .map(|t| {
+                self.gpu
+                    .as_ref()
+                    .filter(|_| self.on_gpu[t] && !skip[t])
+                    .and_then(|gpu| gpu.block(t))
+            })
+            .collect_vec();
+        izip!(
             &self.eval_helpers,
             &mut self.zerocheck_tilde_evals,
             &mut self.logup_tilde_evals,
             &self.n_per_trace,
             &self.mat_evals_per_trace,
             &self.sels_per_trace,
-            &self.eq_xi_per_trace,
-            &self.eq_3b_per_trace
+            &self.eq_3b_per_trace,
+            &blocks,
+            skip
         )
         .collect_vec()
         .into_par_iter()
         .map(
-            |(helper, zc_tilde, logup_tilde, &n, mats, sels, eq_xi_tree, eq_3bs)| {
+            |(helper, zc_tilde, logup_tilde, &n, mats, sels, eq_3bs, block, &skip)| {
+                if skip {
+                    return Default::default();
+                }
                 let n_lift = n.max(0) as usize;
                 let has_logup = !helper.interactions.is_empty();
                 let norm_factor_denom = 1 << (-n).max(0);
@@ -1455,9 +1865,8 @@ where
                 if round > n_lift {
                     if round == n_lift + 1 {
                         // Height is 1 — extract single row as Vec
-                        let parts: Vec<Vec<SC::EF>> = iter::once(sels)
-                            .chain(mats.iter())
-                            .map(|mat| mat.values.to_vec())
+                        let parts: Vec<Vec<SC::EF>> = iter::once(sels.row().to_vec())
+                            .chain(mats.iter().map(|mat| mat.values.to_vec()))
                             .collect();
                         *zc_tilde = eq_r_acc.unwrap() * helper.acc_constraints(&parts, lambda_pows);
                         if has_logup {
@@ -1483,8 +1892,11 @@ where
                 }
                 let log_num_y = n_lift - round;
                 let num_y = 1 << log_num_y;
-                let eq_xi = &eq_xi_tree[num_y - 1..];
-                let mat_refs = mats.iter().collect_vec();
+                let eq_xi = tree_level(&eq_trees[n_lift], log_num_y);
+                let mat_refs = match block {
+                    Some(block) => EfMat::from_block(block),
+                    None => mats.iter().map(EfMat::row_major).collect_vec(),
+                };
                 let fused_evals = helper.program.as_ref().and_then(|prog| {
                     fused::mle_trace(
                         prog,
@@ -1503,8 +1915,19 @@ where
                 let (zc, [mut numer, denom]) = match fused_evals {
                     Some([zc, numer, denom]) => (zc, [numer, denom]),
                     None => {
+                        // A GPU trace the fused pass refuses: the original code, on a row-major
+                        // copy.
+                        let gpu_mats: Vec<RowMajorMatrix<SC::EF>> = match block {
+                            Some(block) => EfMat::from_block(block)
+                                .iter()
+                                .map(EfMat::to_row_major)
+                                .collect(),
+                            None => vec![],
+                        };
+                        let mats = if block.is_some() { &gpu_mats } else { mats };
+                        let sels_matrix = sels.matrix(2 * num_y);
                         let parts_vec: Vec<&RowMajorMatrix<SC::EF>> =
-                            iter::once(sels).chain(mats.iter()).collect();
+                            iter::once(&sels_matrix).chain(mats.iter()).collect();
                         let [zc] = crate::row_major_ops::sumcheck_round_poly_evals_rm(
                             log_num_y + 1,
                             sp_deg,
@@ -1541,25 +1964,7 @@ where
                 (zc, [numer, denom])
             },
         )
-        .collect::<Vec<_>>();
-        let mut logups = Vec::with_capacity(2 * per_trace.len());
-        let mut zerochecks = Vec::with_capacity(per_trace.len());
-        for (zc, logup) in per_trace {
-            logups.extend(logup);
-            zerochecks.push(zc);
-        }
-        let evals: Vec<Vec<SC::EF>> = logups.into_iter().chain(zerochecks).collect();
-        if let Some((reference, (zc_tilde, logup_tilde))) = check {
-            assert!(
-                evals == reference,
-                "logup_zerocheck_mle_check: round {round} evaluations differ"
-            );
-            assert!(
-                self.zerocheck_tilde_evals == zc_tilde && self.logup_tilde_evals == logup_tilde,
-                "logup_zerocheck_mle_check: round {round} tail values differ"
-            );
-        }
-        evals
+        .collect::<Vec<_>>()
     }
 
     /// The original MLE-round code, kept for `OPENVM_METAL_CHECK=1` and as the reference of the
@@ -1570,22 +1975,21 @@ where
         r_prev: SC::EF,
     ) -> Vec<Vec<SC::EF>> {
         let sp_deg = self.constraint_degree;
+        let eq_trees = &self.eq_trees;
         let sp_zerocheck_evals: Vec<Vec<SC::EF>> = izip!(
             &self.eval_helpers,
             &mut self.zerocheck_tilde_evals,
             &self.n_per_trace,
             &self.mat_evals_per_trace,
-            &self.sels_per_trace,
-            &self.eq_xi_per_trace
+            &self.sels_per_trace
         )
-        .map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree)| {
+        .map(|(helper, tilde_eval, &n, mats, sels)| {
             let n_lift = n.max(0) as usize;
             if round > n_lift {
                 if round == n_lift + 1 {
                     // Height is 1 — extract single row as Vec
-                    let parts: Vec<Vec<SC::EF>> = iter::once(sels)
-                        .chain(mats.iter())
-                        .map(|mat| mat.values.to_vec())
+                    let parts: Vec<Vec<SC::EF>> = iter::once(sels.row().to_vec())
+                        .chain(mats.iter().map(|mat| mat.values.to_vec()))
                         .collect();
                     let eq_r_acc = *self.eq_ns.last().unwrap();
                     *tilde_eval = eq_r_acc * helper.acc_constraints(&parts, &self.lambda_pows);
@@ -1596,9 +2000,10 @@ where
             } else {
                 let log_num_y = n_lift - round;
                 let num_y = 1 << log_num_y;
-                let eq_xi = &eq_xi_tree[num_y - 1..];
+                let eq_xi = tree_level(&eq_trees[n_lift], log_num_y);
+                let sels_matrix = sels.matrix(2 * num_y);
                 let parts_vec: Vec<&RowMajorMatrix<SC::EF>> =
-                    iter::once(sels).chain(mats.iter()).collect();
+                    iter::once(&sels_matrix).chain(mats.iter()).collect();
                 let [s] = crate::row_major_ops::sumcheck_round_poly_evals_rm(
                     log_num_y + 1,
                     sp_deg,
@@ -1620,10 +2025,9 @@ where
             &self.n_per_trace,
             &self.mat_evals_per_trace,
             &self.sels_per_trace,
-            &self.eq_xi_per_trace,
             &self.eq_3b_per_trace
         )
-        .flat_map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree, eq_3bs)| {
+        .flat_map(|(helper, tilde_eval, &n, mats, sels, eq_3bs)| {
             if helper.interactions.is_empty() {
                 return [vec![SC::EF::ZERO; sp_deg], vec![SC::EF::ZERO; sp_deg]];
             }
@@ -1633,9 +2037,8 @@ where
             if round > n_lift {
                 if round == n_lift + 1 {
                     // Height is 1 — extract single row as Vec
-                    let parts: Vec<Vec<SC::EF>> = iter::once(sels)
-                        .chain(mats.iter())
-                        .map(|mat| mat.values.to_vec())
+                    let parts: Vec<Vec<SC::EF>> = iter::once(sels.row().to_vec())
+                        .chain(mats.iter().map(|mat| mat.values.to_vec()))
                         .collect();
                     let eq_sharp_r_acc = *self.eq_sharp_ns.last().unwrap();
                     *tilde_eval = helper
@@ -1649,11 +2052,12 @@ where
                 };
                 tilde_eval.map(|tilde_eval| vec![tilde_eval])
             } else {
-                let parts_vec: Vec<&RowMajorMatrix<SC::EF>> =
-                    iter::once(sels).chain(mats.iter()).collect();
                 let log_num_y = n_lift - round;
                 let num_y = 1 << log_num_y;
-                let eq_xi = &eq_xi_tree[num_y - 1..];
+                let sels_matrix = sels.matrix(2 * num_y);
+                let parts_vec: Vec<&RowMajorMatrix<SC::EF>> =
+                    iter::once(&sels_matrix).chain(mats.iter()).collect();
+                let eq_xi = tree_level(&eq_trees[n_lift], log_num_y);
                 let [mut numer, denom] = crate::row_major_ops::sumcheck_round_poly_evals_rm(
                     log_num_y + 1,
                     sp_deg,
@@ -1679,10 +2083,106 @@ where
             .collect()
     }
 
-    pub fn fold_mle_evals(&mut self, round: usize, r_round: SC::EF) {
+    /// `OPENVM_METAL_CHECK=1`: the GPU's folded trace `t` against the CPU copy, value by value.
+    fn check_gpu_trace(&self, t: usize, what: &str) {
+        let got = self.gpu.as_ref().unwrap().read_row_major(t).unwrap();
+        let want = &self.mat_evals_per_trace[t];
+        assert_eq!(got.len(), want.len(), "zerocheck_gpu_check: {what}: views");
+        for (v, ((values, width), want)) in zip(&got, want).enumerate() {
+            assert!(
+                *width == want.width && *values == want.values,
+                "zerocheck_gpu_check: {what}: trace {t} view {v} differs"
+            );
+        }
+    }
+
+    /// Moves every GPU trace with at most `2^handoff_log` rows left after `round` folds to the
+    /// CPU matrices: the last rounds are too small for a command buffer each.
+    fn handoff_small(&mut self, ctx: &ProvingContext<CpuBackend<SC>>, round: usize) {
+        let check = metal::check_enabled();
+        let limit = round.saturating_add(metal::zerocheck_handoff_log());
+        for t in 0..self.on_gpu.len() {
+            if !self.on_gpu[t] || (self.n_per_trace[t].max(0) as usize) > limit {
+                continue;
+            }
+            if check {
+                self.check_gpu_trace(t, "hand-off");
+            } else {
+                let Some(rows) = self.gpu.as_ref().unwrap().read_row_major(t) else {
+                    self.rebuild_on_cpu(ctx);
+                    return;
+                };
+                self.mat_evals_per_trace[t] = rows
+                    .into_iter()
+                    .map(|(values, width)| RowMajorMatrix::new(values, width))
+                    .collect();
+            }
+            self.on_gpu[t] = false;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.release(t);
+            }
+        }
+        if self.gpu.is_some() && !self.on_gpu.contains(&true) {
+            self.gpu = None;
+        }
+    }
+
+    /// The GPU failed: rebuild the folded traces it still held on the CPU from the traces and
+    /// `r_0, r_1, ..` (the folds done so far), and carry on there.
+    fn rebuild_on_cpu(&mut self, ctx: &ProvingContext<CpuBackend<SC>>) {
+        let l_skip = self.l_skip;
+        if !metal::check_enabled() {
+            let weights = ple_weights::<SC::F, SC::EF>(l_skip, self.r_history[0]);
+            let rs = &self.r_history[1..];
+            let on_gpu = &self.on_gpu;
+            let rebuilt = zip(&self.eval_helpers, &ctx.per_trace)
+                .enumerate()
+                .filter(|&(t, _)| on_gpu[t])
+                .collect_vec()
+                .into_par_iter()
+                .map(|(t, (helper, (_, trace_ctx)))| {
+                    let mut mats = helper
+                        .view_mats_rowmaj(trace_ctx)
+                        .into_iter()
+                        .map(|(rm, rot)| fold_ple_evals_rowmajor(l_skip, rm, rot, &weights))
+                        .collect_vec();
+                    for &r in rs {
+                        mats = crate::row_major_ops::batch_fold_mle_evals_rm(mats, r);
+                    }
+                    (t, mats)
+                })
+                .collect::<Vec<_>>();
+            for (t, mats) in rebuilt {
+                self.mat_evals_per_trace[t] = mats;
+            }
+        }
+        self.on_gpu.fill(false);
+        self.gpu = None;
+    }
+
+    pub fn fold_mle_evals(
+        &mut self,
+        ctx: &ProvingContext<CpuBackend<SC>>,
+        round: usize,
+        r_round: SC::EF,
+    ) {
         // openvm-metal: `OPENVM_METAL_CHECK=1` compares every fold with the original one,
         // computed per trace just before its fold (no copy of the whole state).
         let check = metal::check_enabled();
+        self.r_history.push(r_round);
+        // The GPU folds with the next round's evaluation (one command buffer) unless a trace is
+        // to be handed over now or the CPU copy is being compared.
+        let limit = round.saturating_add(metal::zerocheck_handoff_log());
+        let handoff_due = (0..self.on_gpu.len())
+            .any(|t| self.on_gpu[t] && (self.n_per_trace[t].max(0) as usize) <= limit);
+        let mut gpu = self.gpu.take();
+        let defer = gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.eval_ready() && !handoff_due && !check);
+        if defer {
+            gpu.as_mut().unwrap().defer_fold(r_round);
+        }
+        let fold_now = !defer && gpu.is_some();
         let fold = |mats: Vec<RowMajorMatrix<SC::EF>>, what: &str| {
             let want = check.then(|| {
                 mats.iter()
@@ -1700,23 +2200,58 @@ where
             }
             got
         };
-        self.mat_evals_per_trace = take(&mut self.mat_evals_per_trace)
-            .into_par_iter()
-            .map(|mats| fold(mats, "trace"))
-            .collect::<Vec<_>>();
-        self.sels_per_trace = fold(take(&mut self.sels_per_trace), "selector");
-        self.eq_xi_per_trace.par_iter_mut().for_each(|eq| {
-            if eq.len() > 1 {
-                eq.truncate(eq.len() / 2);
-            }
+        let cpu_mats = take(&mut self.mat_evals_per_trace);
+        let (gpu_failed, cpu_mats) = std::thread::scope(|scope| {
+            let job = gpu
+                .as_mut()
+                .filter(|_| fold_now)
+                .map(|gpu| scope.spawn(move || gpu.fold_mle(r_round).is_err()));
+            let cpu_mats = cpu_mats
+                .into_par_iter()
+                .map(|mats| fold(mats, "trace"))
+                .collect::<Vec<_>>();
+            let failed = job.is_some_and(|job| job.join().expect("the GPU fold does not panic"));
+            (failed, cpu_mats)
         });
+        self.mat_evals_per_trace = cpu_mats;
+        self.gpu = gpu;
+        if gpu_failed {
+            self.rebuild_on_cpu(ctx);
+        } else if check {
+            for t in (0..self.on_gpu.len()).filter(|&t| self.on_gpu[t]) {
+                self.check_gpu_trace(t, &format!("MLE fold, round {round}"));
+            }
+        }
+        for (&n, sels) in zip(&self.n_per_trace, &mut self.sels_per_trace) {
+            let n_lift = n.max(0) as usize;
+            if round > n_lift {
+                continue;
+            }
+            let rows = 2usize << (n_lift - round);
+            let want = check.then(|| {
+                crate::row_major_ops::fold_mle_evals_rm_reference(&sels.matrix(rows), r_round)
+            });
+            sels.fold(r_round);
+            if let Some(want) = want {
+                assert!(
+                    want.values == sels.matrix(rows / 2).values,
+                    "fold_mle_check: round {round} selector fold differs"
+                );
+            }
+        }
         let xi = self.xi[self.l_skip + round - 1];
         let eq_r = eval_eq_mle(&[xi], &[r_round]);
         self.eq_ns.push(self.eq_ns[round - 1] * eq_r);
         self.eq_sharp_ns.push(self.eq_sharp_ns[round - 1] * eq_r);
+        self.handoff_small(ctx, round);
     }
 
-    pub fn into_column_openings(&mut self) -> Vec<Vec<Vec<SC::EF>>> {
+    pub fn into_column_openings(
+        &mut self,
+        ctx: &ProvingContext<CpuBackend<SC>>,
+    ) -> Vec<Vec<Vec<SC::EF>>> {
+        self.handoff_small(ctx, usize::MAX);
+        self.gpu = None;
         let num_airs_present = self.mat_evals_per_trace.len();
         let mut column_openings = Vec::with_capacity(num_airs_present);
         for (helper, mut mat_evals) in self
@@ -1867,7 +2402,10 @@ fn check_gkr_input<SC: StarkProtocolConfig>(
             .all(|f| f.p == SC::EF::ZERO && f.q == alpha),
         "gkr_input_metal_check: padding differs"
     );
-    info!(len = evals.len(), "gkr_input_metal_check: Metal matches CPU");
+    info!(
+        len = evals.len(),
+        "gkr_input_metal_check: Metal matches CPU"
+    );
 }
 
 // ============================================================================
@@ -2104,14 +2642,14 @@ where
     prover.prev_s_eval = s_0_poly.eval_at_point(r_0);
     debug!("s_0(r_0) = {}", prover.prev_s_eval);
 
-    prover.fold_ple_evals(ctx, r_0);
+    info_span!("zerocheck_fold_ple").in_scope(|| prover.fold_ple_evals(ctx, r_0));
 
     // MLE rounds
     let _mle_rounds_span =
         info_span!("prover.batch_constraints.mle_rounds", phase = "prover").entered();
     debug!(%s_deg);
     for round in 1..=n_max {
-        let sp_round_evals = prover.sumcheck_polys_eval(round, r[round - 1]);
+        let sp_round_evals = prover.sumcheck_polys_eval(ctx, round, r[round - 1]);
         let tail_start = prover
             .n_per_trace
             .iter()
@@ -2178,12 +2716,12 @@ where
         r.push(r_round);
         prover.prev_s_eval = batch_s.eval_at_point(r_round);
 
-        prover.fold_mle_evals(round, r_round);
+        prover.fold_mle_evals(ctx, round, r_round);
     }
     drop(_mle_rounds_span);
     assert_eq!(r.len(), n_max + 1);
 
-    let column_openings = prover.into_column_openings();
+    let column_openings = prover.into_column_openings(ctx);
 
     // Observe openings
     for (helper, openings) in prover.eval_helpers.iter().zip(column_openings.iter()) {

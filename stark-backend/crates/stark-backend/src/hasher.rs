@@ -1,4 +1,4 @@
-use std::{fmt::Debug, marker::PhantomData};
+use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 
 use derivative::Derivative;
 use p3_field::Field;
@@ -18,13 +18,21 @@ use {
 /// and provides a `Digest` type for internal nodes.
 pub trait MerkleHasher: 'static + Clone + Send + Sync {
     type F: Field;
-    type Digest: 'static + Copy + Send + Sync;
+    type Digest: 'static + Copy + Send + Sync + PartialEq;
 
     /// Hash a slice of field elements into a digest (used for leaf hashing).
     fn hash_slice(&self, vals: &[Self::F]) -> Self::Digest;
 
     /// Compress two digests into one (used for internal Merkle tree nodes).
     fn compress(&self, left: Self::Digest, right: Self::Digest) -> Self::Digest;
+
+    /// The round constants of the BN254 Poseidon2 permutations this hasher is built from, when it
+    /// is `Poseidon2(width 3)` row hashing of BabyBear values (packed into BN254 elements) with
+    /// `Poseidon2(width 2)` compression, and `Digest` is `[Bn254; 1]`. Provers that run these
+    /// permutations on another device use them; `None` for any other hasher.
+    fn bn254_poseidon2(&self) -> Option<&Bn254Poseidon2Params> {
+        None
+    }
 
     /// Compress a vector of digests (must be power-of-two length) into a single digest
     /// by repeated binary compression.
@@ -41,6 +49,26 @@ pub trait MerkleHasher: 'static + Clone + Send + Sync {
     }
 }
 
+/// The round constants of one BN254 Poseidon2 permutation, in the order the permutation uses them:
+/// the initial external rounds (`width` elements each), the internal rounds (one element each,
+/// added to the first state element) and the terminal external rounds. Every element is the 8
+/// little-endian 32-bit limbs of its Montgomery form (`R = 2^256`), the memory layout of
+/// `p3_bn254::Bn254`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bn254Poseidon2Rounds {
+    pub initial: Vec<[u32; 8]>,
+    pub internal: Vec<[u32; 8]>,
+    pub terminal: Vec<[u32; 8]>,
+}
+
+/// The two BN254 Poseidon2 permutations of a Merkle hasher: width 3 (rate 2, rows) and width 2
+/// (compression); see [`MerkleHasher::bn254_poseidon2`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bn254Poseidon2Params {
+    pub width3: Bn254Poseidon2Rounds,
+    pub width2: Bn254Poseidon2Rounds,
+}
+
 /// [MerkleHasher] implementation built from a cryptographic hash function and a compression
 /// function. This struct is intended for use by the protocol verifier. Prover backends may use
 /// independent but functionally equivalent implementations.
@@ -54,13 +82,24 @@ pub trait MerkleHasher: 'static + Clone + Send + Sync {
 pub struct Hasher<F, Digest, H, C> {
     hash: H,
     compress: C,
+    #[new(default)]
+    bn254_poseidon2: Option<Arc<Bn254Poseidon2Params>>,
     _phantom: PhantomData<(F, Digest)>,
+}
+
+impl<F, Digest, H, C> Hasher<F, Digest, H, C> {
+    /// Declares the constants of the BN254 Poseidon2 permutations behind `hash` and `compress`
+    /// (see [`MerkleHasher::bn254_poseidon2`]). They must be the permutations' real constants.
+    pub fn with_bn254_poseidon2(mut self, params: Bn254Poseidon2Params) -> Self {
+        self.bn254_poseidon2 = Some(Arc::new(params));
+        self
+    }
 }
 
 impl<F, Digest, H, C> MerkleHasher for Hasher<F, Digest, H, C>
 where
     F: Field,
-    Digest: 'static + Copy + Send + Sync,
+    Digest: 'static + Copy + Send + Sync + PartialEq,
     H: 'static + Send + Sync + CryptographicHasher<F, Digest>,
     C: 'static + Send + Sync + PseudoCompressionFunction<Digest, 2>,
 {
@@ -73,6 +112,10 @@ where
 
     fn compress(&self, left: Self::Digest, right: Self::Digest) -> Self::Digest {
         self.compress.compress([left, right])
+    }
+
+    fn bn254_poseidon2(&self) -> Option<&Bn254Poseidon2Params> {
+        self.bn254_poseidon2.as_deref()
     }
 }
 

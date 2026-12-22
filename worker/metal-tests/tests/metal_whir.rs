@@ -11,7 +11,7 @@ use openvm_stark_backend::{
     prover::{
         metal::{stats, whir_batched_mle, whir_w_accumulate},
         poly::{eval_to_coeff_rs_message, Mle},
-        ColMajorMatrix,
+        ColMajorMatrix, MatrixDimensions,
     },
 };
 use openvm_stark_sdk::p3_baby_bear::BabyBear;
@@ -57,7 +57,8 @@ fn batched_mle_matches_reference() {
             .collect();
         let mu = random_ef(&mut rng);
         let mu_powers: Vec<EF> = mu.powers().take(widths.iter().sum()).collect();
-        let refs: Vec<&ColMajorMatrix<BabyBear>> = mats.iter().collect();
+        let refs: Vec<(&[BabyBear], usize)> =
+            mats.iter().map(|m| (&m.values[..], m.width())).collect();
         let gpu = on_gpu(&what, || whir_batched_mle(&refs, &mu_powers, l_skip));
 
         // Each column through the reference maps, then the mu-weighted sum.
@@ -146,17 +147,20 @@ fn batched_mle_refuses_bad_shapes() {
     let before = stats();
     // A chunk size the shader does not take, up to one that would overflow `1 << l_skip`.
     for l_skip in [6, 63, 64, usize::MAX] {
-        assert!(whir_batched_mle(&[&mat], &mu_powers, l_skip).is_none(), "l_skip {l_skip}");
+        assert!(
+            whir_batched_mle(&[(&mat.values[..], 2)], &mu_powers, l_skip).is_none(),
+            "l_skip {l_skip}"
+        );
     }
     // One mu power per column.
-    assert!(whir_batched_mle(&[&mat], &mu_powers[..1], 4).is_none());
+    assert!(whir_batched_mle(&[(&mat.values[..], 2)], &mu_powers[..1], 4).is_none());
     // `values` no longer matches the dimensions.
-    let mut longer = ColMajorMatrix::new(mat.values.clone(), 2);
-    longer.values.push(BabyBear::ONE);
-    assert!(whir_batched_mle(&[&longer], &mu_powers, 4).is_none());
-    let mut shorter = ColMajorMatrix::new(mat.values.clone(), 2);
-    shorter.values.pop();
-    assert!(whir_batched_mle(&[&shorter], &mu_powers, 4).is_none());
+    let mut longer = mat.values.clone();
+    longer.push(BabyBear::ONE);
+    assert!(whir_batched_mle(&[(&longer[..], 2)], &mu_powers, 4).is_none());
+    let mut shorter = mat.values.clone();
+    shorter.pop();
+    assert!(whir_batched_mle(&[(&shorter[..], 2)], &mu_powers, 4).is_none());
     let after = stats();
     assert_eq!(after.whir_gpu, before.whir_gpu);
     assert_eq!(after.whir_fallback, before.whir_fallback);

@@ -9,7 +9,7 @@ use openvm_stark_backend::{
     proof::{BatchConstraintProof, GkrProof, StackingProof, WhirProof},
     prover::{
         poly::Mle,
-        stacked_pcs::{stacked_matrix, StackedPcsData},
+        stacked_pcs::{StackedLayout, StackedPcsData},
         stacked_reduction::prove_stacked_opening_reduction,
         ColMajorMatrix, CommittedTraceData, DeviceDataTransporter, DeviceMultiStarkProvingKey,
         DeviceStarkProvingKey, MatrixDimensions, MultiRapProver, OpeningProver, ProverDevice,
@@ -20,13 +20,14 @@ use openvm_stark_backend::{
 use p3_field::{ExtensionField, PrimeCharacteristicRing, TwoAdicField};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
+use p3_util::log2_strict_usize;
 use tracing::instrument;
 
 use crate::{
     backend::CpuBackend,
     error::CpuProverError,
-    merkle::{rs_encode_and_merkle_cpu, CpuMerkleTree},
-    pcs_data::CpuStackedPcsData,
+    merkle::{metal_stack_and_merkle, rs_encode_and_merkle_cpu, CpuMerkleTree},
+    pcs_data::{stack_row_major, CpuStackedPcsData, StoredMatrix},
     stacked_reduction::StackedReductionCpuNew,
     two_adic::DftTwiddles,
 };
@@ -74,22 +75,39 @@ where
         &self,
         traces: &[&RowMajorMatrix<SC::F>],
     ) -> Result<(SC::Digest, CpuStackedPcsData<SC::F, SC::Digest>), Self::Error> {
-        // Convert row-major to col-major for stacking commitment
-        let col_major_traces: Vec<ColMajorMatrix<SC::F>> = traces
-            .iter()
-            .map(|rm| ColMajorMatrix::from_row_major(rm))
-            .collect();
-        let col_major_refs: Vec<&ColMajorMatrix<SC::F>> = col_major_traces.iter().collect();
-
         let params = self.params();
-        let (q_trace, layout) = stacked_matrix(params.l_skip, params.n_stack, &col_major_refs)?;
-        let tree = rs_encode_and_merkle_cpu(
+        let sorted_meta = traces
+            .iter()
+            .map(|t| (t.width, log2_strict_usize(t.values.len() / t.width)))
+            .collect_vec();
+        let layout =
+            StackedLayout::new(params.l_skip, params.l_skip + params.n_stack, sorted_meta)?;
+        let row_major: Vec<(&[SC::F], usize)> = traces
+            .iter()
+            .map(|t| (t.values.as_slice(), t.width))
+            .collect();
+        let rows_per_query = 1 << params.k_whir();
+        // openvm-metal: stacking, encoding and tree on the GPU when available.
+        let (q_trace, tree) = match metal_stack_and_merkle(
             self.config().hasher(),
-            params.l_skip,
+            &layout,
+            &row_major,
             params.log_blowup,
-            &q_trace,
-            1 << params.k_whir(),
-        );
+            rows_per_query,
+        ) {
+            Some(out) => out,
+            None => {
+                let q_trace = stack_row_major(&layout, &row_major);
+                let tree = rs_encode_and_merkle_cpu(
+                    self.config().hasher(),
+                    params.l_skip,
+                    params.log_blowup,
+                    &q_trace,
+                    rows_per_query,
+                );
+                (q_trace, tree)
+            }
+        };
         let root = tree.root()?;
         let data = CpuStackedPcsData::new(layout, q_trace, tree);
         Ok((root, data))
@@ -294,7 +312,11 @@ fn stacked_pcs_data_to_cpu<SC: StarkProtocolConfig>(
             pcs_data.tree.rows_per_query(),
         )
     };
-    CpuStackedPcsData::new(pcs_data.layout.clone(), pcs_data.matrix.clone(), cpu_tree)
+    CpuStackedPcsData::new(
+        pcs_data.layout.clone(),
+        StoredMatrix::from(pcs_data.matrix.clone()),
+        cpu_tree,
+    )
 }
 
 /// In-place PLE evaluation-to-coefficient conversion.

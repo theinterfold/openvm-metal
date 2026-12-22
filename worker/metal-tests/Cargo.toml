@@ -18,9 +18,10 @@ openvm-metal-common = { path = "../../stark-backend/crates/metal-common" }
 # test-utils: the proof fixtures of the end-to-end test.
 openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["parallel", "metal-test-hooks", "test-utils"] }
 # cpu-backend: the row-major prover, whose RS encoding and WHIR steps run on the GPU.
-openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["parallel", "cpu-backend"] }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["parallel", "cpu-backend", "baby-bear-bn254-poseidon2"] }
 rand = "0.9"
 # The bench prints the GPU timings the prover logs.
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [patch."https://github.com/openvm-org/stark-backend.git"]

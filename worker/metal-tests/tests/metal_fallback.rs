@@ -4,19 +4,22 @@
 #![cfg(target_os = "macos")]
 
 use openvm_stark_backend::{
+    p3_matrix::dense::RowMajorMatrix,
     prover::{
         fractional_sumcheck_gkr::{
             fractional_sumcheck_cpu, fractional_sumcheck_input, Frac, GkrInputEvals,
         },
         metal::{
             merkle_layers, rs_commit, stats, test_hooks::set_fail_point, whir_batched_mle,
-            whir_w_accumulate, FailPoint,
+            whir_w_accumulate, FailPoint, GpuHasher,
         },
-        ColMajorMatrix,
+        ColMajorMatrix, TraceCommitter,
     },
-    FiatShamirTranscript,
+    FiatShamirTranscript, StarkEngine, SystemParams,
 };
-use openvm_stark_sdk::{config::baby_bear_poseidon2::*, p3_baby_bear::BabyBear};
+use openvm_stark_sdk::{
+    config::baby_bear_poseidon2::*, openvm_cpu_backend::CpuDevice, p3_baby_bear::BabyBear,
+};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 type SC = BabyBearPoseidon2Config;
@@ -40,6 +43,7 @@ fn metal_failures_fall_back_to_the_cpu() {
         FailPoint::GkrInput,
         FailPoint::GkrSetup,
         FailPoint::GkrMidway,
+        FailPoint::GkrXiOne,
         FailPoint::None,
     ] {
         set_fail_point(point);
@@ -53,7 +57,11 @@ fn metal_failures_fall_back_to_the_cpu() {
         let after = stats();
 
         let failed = point != FailPoint::None;
-        assert_eq!(after.gkr_fallback - before.gkr_fallback, failed as u64, "{point:?}");
+        assert_eq!(
+            after.gkr_fallback - before.gkr_fallback,
+            failed as u64,
+            "{point:?}"
+        );
         assert_eq!(after.gkr_gpu - before.gkr_gpu, !failed as u64, "{point:?}");
         assert_eq!(proof.fractional_sum, cpu.0.fractional_sum, "{point:?}");
         assert_eq!(proof.sumcheck_polys, cpu.0.sumcheck_polys, "{point:?}");
@@ -72,36 +80,55 @@ fn metal_failures_fall_back_to_the_cpu() {
     // tree runs on the GPU again.
     let (width, height) = (8, 1 << 10);
     let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
-    let good = merkle_layers(&vals, width, height, 4).expect("Metal is on");
+    let layers = || {
+        merkle_layers::<BabyBear, [BabyBear; 8]>(GpuHasher::baby_bear(), &vals, width, height, 4)
+    };
+    let good = layers().expect("Metal is on");
     set_fail_point(FailPoint::Merkle);
     let before = stats();
-    assert!(merkle_layers(&vals, width, height, 4).is_none());
+    assert!(layers().is_none());
     set_fail_point(FailPoint::None);
     assert_eq!(stats().merkle_fallback - before.merkle_fallback, 1);
-    assert_eq!(merkle_layers(&vals, width, height, 4), Some(good));
+    assert_eq!(layers(), Some(good));
 
     // RS encoding, WHIR MLE conversion and `w_evals`: each failed step returns None (the caller
     // then runs the CPU code), counts one fallback, leaves its output alone, and the next call
     // runs on the GPU again.
     let (height, width) = (1 << 9, 3);
     let evals: Vec<BabyBear> = (0..height * width).map(|_| rng.random()).collect();
-    let good = rs_commit(&evals, height, width, 4, 1, 4).expect("Metal is on");
+    let commit = || {
+        rs_commit::<BabyBear, [BabyBear; 8]>(
+            Some(GpuHasher::baby_bear()),
+            &evals,
+            height,
+            width,
+            4,
+            1,
+            4,
+        )
+    };
+    let good = commit().expect("Metal is on");
     set_fail_point(FailPoint::Ntt);
     let before = stats();
-    assert!(rs_commit(&evals, height, width, 4, 1, 4).is_none());
+    assert!(commit().is_none());
     set_fail_point(FailPoint::None);
     assert_eq!(stats().ntt_fallback - before.ntt_fallback, 1);
-    assert_eq!(rs_commit(&evals, height, width, 4, 1, 4), Some(good));
+    let again = commit().expect("Metal is on");
+    assert!(
+        again.rows[..] == good.rows[..]
+            && again.layers.unwrap().to_vecs() == good.layers.unwrap().to_vecs()
+    );
 
     let mat = ColMajorMatrix::new(evals, width);
+    let mats = [(&mat.values[..], width)];
     let mu: Vec<EF> = (0..width).map(|_| rng.random()).collect();
-    let good = whir_batched_mle(&[&mat], &mu, 4).expect("Metal is on");
+    let good = whir_batched_mle(&mats, &mu, 4).expect("Metal is on");
     set_fail_point(FailPoint::WhirMle);
     let before = stats();
-    assert!(whir_batched_mle(&[&mat], &mu, 4).is_none());
+    assert!(whir_batched_mle(&mats, &mu, 4).is_none());
     set_fail_point(FailPoint::None);
     assert_eq!(stats().whir_fallback - before.whir_fallback, 1);
-    assert_eq!(whir_batched_mle(&[&mat], &mu, 4), Some(good));
+    assert_eq!(whir_batched_mle(&mats, &mu, 4), Some(good));
 
     let w: Vec<EF> = (0..1 << 10).map(|_| rng.random()).collect();
     let (z0, gamma): (EF, EF) = (rng.random(), rng.random());
@@ -118,4 +145,26 @@ fn metal_failures_fall_back_to_the_cpu() {
     let mut again = w;
     whir_w_accumulate(&mut again, z0, gamma, &zs).expect("Metal is on");
     assert!(again == good);
+
+    // Trace commit: a failure after the GPU stacked and encoded (everything is in pooled buffers)
+    // gives the CPU stacking and tree, with the same commitment and stacked matrix.
+    let engine: BabyBearPoseidon2CpuEngine = StarkEngine::new(SystemParams::new_for_testing(10));
+    let device = CpuDevice::new(engine.config().clone());
+    let traces: Vec<RowMajorMatrix<BabyBear>> = [(10, 5), (9, 3), (2, 2)]
+        .iter()
+        .map(|&(log_h, w)| RowMajorMatrix::new((0..w << log_h).map(|_| rng.random()).collect(), w))
+        .collect();
+    let refs: Vec<_> = traces.iter().collect();
+    let (good_root, good) = device.commit(&refs).unwrap();
+    assert!(good.matrix.values.is_metal());
+    set_fail_point(FailPoint::Stack);
+    let before = stats();
+    let (root, data) = device.commit(&refs).unwrap();
+    set_fail_point(FailPoint::None);
+    assert_eq!(stats().ntt_fallback - before.ntt_fallback, 1);
+    assert!(!data.matrix.values.is_metal(), "the CPU stacked the matrix");
+    assert_eq!(root, good_root);
+    assert!(data.matrix.values[..] == good.matrix.values[..]);
+    assert!(data.tree.backing_matrix().values[..] == good.tree.backing_matrix().values[..]);
+    assert!(data.tree.digest_layers().to_vecs() == good.tree.digest_layers().to_vecs());
 }

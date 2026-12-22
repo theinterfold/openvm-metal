@@ -102,6 +102,15 @@ where
     fn observe_commit(&mut self, digest: [F; RATE]) {
         CanObserve::observe(self, digest);
     }
+
+    fn pow_sponge_input(&self) -> Option<([F; 16], usize)> {
+        // The witness goes into rate slot `absorb_idx`; the next sample is word RATE - 1 of one
+        // permutation of this state, whether or not the witness fills the rate.
+        if WIDTH != 16 || RATE != 8 {
+            return None;
+        }
+        Some((self.state.as_slice().try_into().ok()?, self.absorb_idx))
+    }
 }
 
 impl<F, P, const WIDTH: usize, const RATE: usize> CanObserve<F> for DuplexSponge<F, P, WIDTH, RATE>
@@ -172,6 +181,10 @@ where
         for x in digest {
             FiatShamirTranscript::<SC>::observe(self, x);
         }
+    }
+
+    fn pow_sponge_input(&self) -> Option<([F; 16], usize)> {
+        FiatShamirTranscript::<SC>::pow_sponge_input(&self.inner)
     }
 }
 

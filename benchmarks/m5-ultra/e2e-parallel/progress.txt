@@ -1,0 +1,27 @@
+00:27:51 par32-w4 start; load { 24.82 39.28 39.86 }
+00:40:22 par32-w4 exit 0, wall 751 s; load { 25.87 35.13 37.88 }
+    00:27:52 OpenVM: proving the application
+    00:27:58 OpenVM: 171 segments, 4 proving workers
+    00:37:34 OpenVM: aggregating the application proof
+    00:39:14 OpenVM: generating the EVM proof
+    00:40:22 OpenVM: verified the proof, the application identity, and the journal digest
+    00:40:22          79514550272  maximum resident set size
+    00:40:22         142167547464  peak memory footprint
+00:40:22 par8-w4 start; load { 25.87 35.13 37.88 }
+00:59:06 par8-w4 exit 0, wall 1124 s; load { 29.13 33.75 36.80 }
+    00:40:23 OpenVM: proving the application
+    00:40:29 OpenVM: 740 segments, 4 proving workers
+    00:53:00 OpenVM: aggregating the application proof
+    00:57:58 OpenVM: generating the EVM proof
+    00:59:05 OpenVM: verified the proof, the application identity, and the journal digest
+    00:59:06          41016508416  maximum resident set size
+    00:59:06          43759493000  peak memory footprint
+00:59:06 par32-w1 start; load { 29.13 33.75 36.80 }
+01:14:56 par32-w1 exit 0, wall 950 s; load { 28.34 31.97 32.74 }
+    00:59:06 OpenVM: proving the application
+    00:59:12 OpenVM: 171 segments, 1 proving workers
+    01:11:38 OpenVM: aggregating the application proof
+    01:13:48 OpenVM: generating the EVM proof
+    01:14:56 OpenVM: verified the proof, the application identity, and the journal digest
+    01:14:56          40949776384  maximum resident set size
+    01:14:56          49475335904  peak memory footprint

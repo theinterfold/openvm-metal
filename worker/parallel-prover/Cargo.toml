@@ -1,0 +1,43 @@
+[package]
+name = "openvm-metal-parallel-prover"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+
+[workspace]
+resolver = "3"
+
+[features]
+cuda = ["openvm-sdk/cuda", "dep:openvm-cuda-common"]
+# jemalloc misaligns large allocations, so the GPU copies every large trace: off by default.
+jemalloc = ["openvm-sdk/jemalloc", "openvm-circuit/jemalloc", "openvm-sdk-config/jemalloc"]
+
+[dependencies]
+openvm-sdk = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", default-features = false, features = ["parallel", "evm-verify"] }
+openvm-sdk-config = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", default-features = false, features = ["parallel"] }
+openvm-circuit = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", default-features = false, features = ["parallel"] }
+# The CUDA build's `probe` opens a device with it. The same revision the SDK's CUDA backend uses.
+openvm-cuda-common = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", optional = true }
+# Turns on the fork's `metal` feature (the patch below points this git source at the fork).
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false, features = ["metal"] }
+# GPU trace generation for the rv32im chips.
+openvm-metal-tracegen = { path = "../metal-tracegen" }
+openvm-continuations = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", default-features = false, features = ["parallel"] }
+openvm-verify-stark-host = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2" }
+openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.0.1", default-features = false }
+sha2 = "=0.10.9"
+eyre = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+tracing = "0.1"
+
+# This repository's stark-backend fork with Metal compiled in (OPENVM_METAL=1 enables it).
+[patch."https://github.com/openvm-org/stark-backend.git"]
+openvm-stark-backend = { path = "../../stark-backend/crates/stark-backend" }
+openvm-codec-derive = { path = "../../stark-backend/crates/stark-backend/codec-derive" }
+openvm-stark-sdk = { path = "../../stark-backend/crates/stark-sdk" }
+openvm-cpu-backend = { path = "../../stark-backend/crates/cpu-backend" }
+openvm-cuda-backend = { path = "../../stark-backend/crates/cuda-backend" }
+openvm-cuda-builder = { path = "../../stark-backend/crates/cuda-builder" }
+openvm-cuda-common = { path = "../../stark-backend/crates/cuda-common" }

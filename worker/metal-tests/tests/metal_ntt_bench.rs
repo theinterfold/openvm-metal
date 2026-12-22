@@ -3,14 +3,16 @@
 //! shown (default: the Metal module at debug level); `BENCH_ONLY` picks the cases.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::time::Instant;
 
 use openvm_stark_backend::{
     p3_field::{extension::BinomialExtensionField, BasedVectorSpace, PrimeCharacteristicRing},
     p3_maybe_rayon::prelude::*,
     prover::{
-        metal::{ef4_codeword, rs_commit, stats, whir_batched_mle, whir_w_accumulate},
-        ColMajorMatrix,
+        metal::{ef4_codeword, rs_commit, stats, whir_batched_mle, whir_w_accumulate, GpuHasher},
+        ColMajorMatrix, MatrixDimensions,
     },
 };
 use openvm_stark_sdk::p3_baby_bear::BabyBear;
@@ -55,19 +57,22 @@ fn time<T>(what: &str, mut f: impl FnMut() -> Option<T>) {
 #[test]
 #[ignore = "bench"]
 fn ntt_whir_bench() {
-    let filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| "openvm_stark_backend::prover::metal=debug".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    common::log_to_terminal("openvm_stark_backend::prover::metal=debug");
 
     // Trace commits: stacked height 2^24, widths 8 and 9 (leaves: 2^23 x 41), blowup 2.
     for (log_h, width) in [(24, 9), (24, 8), (23, 41), (20, 9)] {
         let height = 1usize << log_h;
         let evals = base(height * width, log_h as u64);
         time(&format!("rs_commit 2^{log_h} x {width}"), || {
-            rs_commit(&evals, height, width, 4, 1, 16)
+            rs_commit::<BabyBear, [BabyBear; 8]>(
+                Some(GpuHasher::baby_bear()),
+                &evals,
+                height,
+                width,
+                4,
+                1,
+                16,
+            )
         });
     }
 
@@ -78,7 +83,7 @@ fn ntt_whir_bench() {
             .map(|c| EF::from_basis_coefficients_slice(c).unwrap())
             .collect();
         time(&format!("ef4_codeword 2^{log_n} -> 2^{log_rows}"), || {
-            ef4_codeword::<BabyBear, EF>(&coeffs, log_rows, 16)
+            ef4_codeword::<EF, [BabyBear; 8]>(Some(GpuHasher::baby_bear()), &coeffs, log_rows, 16)
         });
     }
 
@@ -88,7 +93,7 @@ fn ntt_whir_bench() {
         ColMajorMatrix::new(base(height * 8, 200), 8),
         ColMajorMatrix::new(base(height, 201), 1),
     ];
-    let refs: Vec<_> = mats.iter().collect();
+    let refs: Vec<_> = mats.iter().map(|m| (&m.values[..], m.width())).collect();
     let mut rng = StdRng::seed_from_u64(7);
     let mu: EF = rng.random();
     let mu_powers: Vec<EF> = mu.powers().take(9).collect();

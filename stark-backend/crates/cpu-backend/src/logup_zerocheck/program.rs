@@ -575,6 +575,30 @@ impl Tape {
         &self.groups[kind]
     }
 
+    /// The ops as four words each, for the GPU interpreter (`zc_eval_tape`): the first word is
+    /// the opcode (0 add, 1 sub, 2 mul, 3 neg, 4 accumulate) and, for an accumulation, the sum in
+    /// bits 8..16; the second is the destination register (the group for an accumulation); the
+    /// third and fourth hold the operand registers in 16 bits each (`a | b << 16` for a binary
+    /// op, `r0 | r1 << 16` and `r2 | r3 << 16` for an accumulation). Register indices fit in 16
+    /// bits: the caller checks [`Tape::n_regs`].
+    pub(crate) fn gpu_ops(&self) -> Vec<[u32; 4]> {
+        self.ops
+            .iter()
+            .map(|op| match *op {
+                Op::Add(d, a, b) => [0, d, a | b << 16, 0],
+                Op::Sub(d, a, b) => [1, d, a | b << 16, 0],
+                Op::Mul(d, a, b) => [2, d, a | b << 16, 0],
+                Op::Neg(d, a) => [3, d, a, 0],
+                Op::Acc { kind, group, regs } => [
+                    4 | (kind as u32) << 8,
+                    group,
+                    regs[0] | regs[1] << 16,
+                    regs[2] | regs[3] << 16,
+                ],
+            })
+            .collect()
+    }
+
     /// Runs the tape over `regs` (inputs and constants already written), calling `acc` for every
     /// group of four roots.
     #[inline]

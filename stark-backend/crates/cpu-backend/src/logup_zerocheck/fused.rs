@@ -29,7 +29,9 @@ use std::{
 
 use itertools::Itertools;
 use openvm_stark_backend::{
-    air_builders::symbolic::SymbolicConstraintsDag, poly_common::UnivariatePoly,
+    air_builders::symbolic::SymbolicConstraintsDag,
+    poly_common::UnivariatePoly,
+    prover::metal::{GpuInput, GpuProgram, Round0Fill, Round0Program, Round0Tape},
 };
 use p3_field::{
     BasedVectorSpace, ExtensionField, Field, PackedFieldExtension, PackedValue,
@@ -39,7 +41,10 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 use p3_util::reverse_bits_len;
 
-use super::program::{Input, Program, Tape, DEN, NUM, PAD, TAPE_BOTH, TAPE_LOGUP, TAPE_ZC, ZC};
+use super::{
+    program::{Input, Program, Tape, DEN, NUM, PAD, TAPE_BOTH, TAPE_LOGUP, TAPE_ZC, ZC},
+    EfMat, Sels,
+};
 
 static ROUND0_FUSED: AtomicU64 = AtomicU64::new(0);
 static ROUND0_REFERENCE: AtomicU64 = AtomicU64::new(0);
@@ -304,17 +309,113 @@ fn add_packed<P: Copy + std::ops::AddAssign>(mut a: Vec<P>, b: Vec<P>) -> Vec<P>
 
 /// What fills an input register at a round-0 point.
 #[derive(Clone, Copy)]
-enum Fill {
+pub(crate) enum Fill {
     Local(u32),
     Rot(u32),
     Sel(u8),
 }
 
+/// How round 0 evaluates one trace: the cosets each sum needs, the distinct columns to transform
+/// and what fills each input register.
+pub(crate) struct Round0Plan {
+    pub has_zc: bool,
+    pub has_logup: bool,
+    /// Cosets of the zerocheck sum and of the LogUp sums; `n_cosets` is the larger.
+    pub n_zc: usize,
+    pub n_lu: usize,
+    pub n_cosets: usize,
+    /// The tape of each coset: none when the coset needs neither sum.
+    pub tape_of: Vec<Option<usize>>,
+    /// Distinct `(part, column)` to transform.
+    pub cols: Vec<(u32, u32)>,
+    pub fills: Vec<Fill>,
+    /// Indices into `cols` of the columns some input reads at the next row.
+    pub rot_cols: Vec<u32>,
+}
+
+/// The plan for a trace with parts of `part_widths` columns and constraint degree `d`. `None`
+/// for a shape this pass does not handle.
+pub(crate) fn round0_plan<F: Field>(
+    prog: &Program<F>,
+    part_widths: &[usize],
+    d: usize,
+) -> Option<Round0Plan> {
+    if d == 0 {
+        return None;
+    }
+    let has_zc = prog.n_constraints > 0;
+    let has_logup = !prog.buses.is_empty();
+    let n_zc = d - 1;
+    let n_lu = if has_logup {
+        prog.deg_logup.max(1).min(d)
+    } else {
+        0
+    };
+    let n_cosets = n_zc.max(n_lu);
+    // The tape of coset `c`: none when the coset needs neither sum (an AIR without constraints).
+    let tape_of = (0..n_cosets)
+        .map(|c| match (has_zc && c < n_zc, c < n_lu) {
+            (true, true) => Some(TAPE_BOTH),
+            (true, false) => Some(TAPE_ZC),
+            (false, true) => Some(TAPE_LOGUP),
+            (false, false) => None,
+        })
+        .collect_vec();
+    if tape_of
+        .iter()
+        .any(|t| t.is_some_and(|t| prog.tapes[t].is_none()))
+    {
+        return None;
+    }
+    // Transformed columns and the register fills.
+    let mut cols: Vec<(u32, u32)> = Vec::new();
+    let mut fills = Vec::with_capacity(prog.inputs.len());
+    let mut rot_cols: Vec<u32> = Vec::new();
+    for input in &prog.inputs {
+        let fill = match *input {
+            Input::Sel(s) => Fill::Sel(s),
+            Input::Col { part, col, rot } => {
+                if part as usize >= part_widths.len() || col as usize >= part_widths[part as usize]
+                {
+                    return None;
+                }
+                let t = match cols.iter().position(|&pc| pc == (part, col)) {
+                    Some(t) => t,
+                    None => {
+                        cols.push((part, col));
+                        cols.len() - 1
+                    }
+                } as u32;
+                if rot {
+                    if !rot_cols.contains(&t) {
+                        rot_cols.push(t);
+                    }
+                    Fill::Rot(t)
+                } else {
+                    Fill::Local(t)
+                }
+            }
+        };
+        fills.push(fill);
+    }
+    Some(Round0Plan {
+        has_zc,
+        has_logup,
+        n_zc,
+        n_lu,
+        n_cosets,
+        tape_of,
+        cols,
+        fills,
+        rot_cols,
+    })
+}
+
 /// Round-0 sums of one trace, before the zerocheck post-processing and the LogUp numerator's
 /// normalization: `(q, numer, denom)` as the original `sumcheck_uni_round0_zerocheck_packed`
 /// (`d - 1` cosets) and `sumcheck_uni_round0_batch` (`d` cosets) return them. `parts` are the
-/// trace parts in [`Input::Col`] order, `eq_xi` has one weight per block. `None` for a shape
-/// this pass does not handle.
+/// trace parts in [`Input::Col`] order, `eq_xi` has one weight per block and is a full eq table,
+/// so its weights sum to 1. `None` for a shape this pass does not handle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn round0_trace<F, EF>(
     prog: &Program<F>,
@@ -344,58 +445,21 @@ where
     {
         return None;
     }
-    let has_zc = prog.n_constraints > 0;
-    let has_logup = !prog.buses.is_empty();
-    let n_zc = d - 1;
-    let n_lu = if has_logup {
-        prog.deg_logup.max(1).min(d)
-    } else {
-        0
-    };
-    let n_cosets = n_zc.max(n_lu);
-    // The tape of coset `c`: none when the coset needs neither sum (an AIR without constraints).
-    let tape_of = |c: usize| match (has_zc && c < n_zc, c < n_lu) {
-        (true, true) => Some(TAPE_BOTH),
-        (true, false) => Some(TAPE_ZC),
-        (false, true) => Some(TAPE_LOGUP),
-        (false, false) => None,
-    };
-    if (0..n_cosets).any(|c| tape_of(c).is_some_and(|t| prog.tapes[t].is_none())) {
-        return None;
-    }
+    let part_widths = parts.iter().map(|m| m.width).collect_vec();
+    let Round0Plan {
+        has_zc: _,
+        has_logup,
+        n_zc,
+        n_lu,
+        n_cosets,
+        tape_of,
+        cols,
+        fills,
+        rot_cols,
+    } = round0_plan(prog, &part_widths, d)?;
+    let tape_of = |c: usize| tape_of[c];
     let lanes = <F::Packing as PackedValue>::WIDTH;
     let dim = <EF as BasedVectorSpace<F>>::DIMENSION;
-
-    // Transformed columns and the register fills.
-    let mut cols: Vec<(u32, u32)> = Vec::new();
-    let mut fills = Vec::with_capacity(prog.inputs.len());
-    let mut rot_cols: Vec<u32> = Vec::new();
-    for input in &prog.inputs {
-        let fill = match *input {
-            Input::Sel(s) => Fill::Sel(s),
-            Input::Col { part, col, rot } => {
-                if part as usize >= parts.len() || col as usize >= parts[part as usize].width {
-                    return None;
-                }
-                let t = match cols.iter().position(|&pc| pc == (part, col)) {
-                    Some(t) => t,
-                    None => {
-                        cols.push((part, col));
-                        cols.len() - 1
-                    }
-                } as u32;
-                if rot {
-                    if !rot_cols.contains(&t) {
-                        rot_cols.push(t);
-                    }
-                    Fill::Rot(t)
-                } else {
-                    Fill::Local(t)
-                }
-            }
-        };
-        fills.push(fill);
-    }
     let width = cols.len();
     // The scratch buffers below hold `l * width` and `n_cosets * l * 3` values.
     l.checked_mul(width)?.checked_mul(n_cosets.max(3))?;
@@ -584,8 +648,35 @@ where
         }
     }
 
-    let eq_sum: EF = eq_xi.iter().copied().sum();
     let lane_sum = |pe: &EF::ExtensionPacking| -> EF { (0..lanes).map(|i| pe.extract(i)).sum() };
+    Some(round0_finish::<F, EF>(
+        l_skip,
+        d,
+        n_zc,
+        n_lu,
+        has_logup,
+        consts,
+        |c, z, kind| lane_sum(&acc[(c * l + z) * 3 + kind]),
+    ))
+}
+
+/// The round-0 polynomials from the sums over the blocks: `sum(c, z, kind)` is the sum of
+/// `eq * tape sum` over the blocks at point `z` of coset `c` (before the constant terms `consts`,
+/// which this adds: the `eq` weights sum to 1).
+pub(crate) fn round0_finish<F, EF>(
+    l_skip: usize,
+    d: usize,
+    n_zc: usize,
+    n_lu: usize,
+    has_logup: bool,
+    consts: [EF; 3],
+    sum: impl Fn(usize, usize, usize) -> EF,
+) -> (UnivariatePoly<EF>, [UnivariatePoly<EF>; 2])
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F> + TwoAdicField,
+{
+    let l = 1usize << l_skip;
     let g = F::GENERATOR;
     let q = if n_zc == 0 {
         UnivariatePoly::new(vec![])
@@ -598,11 +689,9 @@ where
             .collect_vec();
         let vals = (0..l)
             .flat_map(|z| {
-                let acc = &acc;
                 let zinv = &zinv;
-                (0..n_zc).map(move |c| {
-                    (lane_sum(&acc[(c * l + z) * 3 + ZC]) + consts[ZC] * eq_sum) * zinv[c]
-                })
+                let sum = &sum;
+                (0..n_zc).map(move |c| (sum(c, z, ZC) + consts[ZC]) * zinv[c])
             })
             .collect_vec();
         UnivariatePoly::from_geometric_cosets_evals_idft(RowMajorMatrix::new(vals, n_zc), g, g)
@@ -613,10 +702,8 @@ where
         [NUM, DEN].map(|kind| {
             let vals = (0..l)
                 .flat_map(|z| {
-                    let acc = &acc;
-                    (0..n_lu).map(move |c| {
-                        lane_sum(&acc[(c * l + z) * 3 + kind]) + consts[kind] * eq_sum
-                    })
+                    let sum = &sum;
+                    (0..n_lu).map(move |c| sum(c, z, kind) + consts[kind])
                 })
                 .collect_vec();
             let mut coeffs = UnivariatePoly::from_geometric_cosets_evals_idft(
@@ -629,46 +716,142 @@ where
             UnivariatePoly::new(coeffs)
         })
     };
-    Some((q, logup))
+    (q, logup)
+}
+
+/// The round-0 program of `prog` for the GPU kernel: the plan, the tapes with the proof's
+/// weights, the constants and the transform tables, plus what the host adds back: the constant
+/// terms and the numbers of cosets. `None` when [`round0_plan`] refuses the shape or the trace
+/// is too wide for the kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn round0_gpu_program<F, EF>(
+    prog: &Program<F>,
+    l_skip: usize,
+    part_widths: &[usize],
+    h: usize,
+    d: usize,
+    lambda_pows: &[EF],
+    eq_3bs: &[EF],
+    beta_pows: &[EF],
+) -> Option<(Round0Program<F, EF>, Round0Finish<EF>)>
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F> + TwoAdicField,
+{
+    let plan = round0_plan(prog, part_widths, d)?;
+    if l_skip >= 16 || !h.is_power_of_two() {
+        return None;
+    }
+    let l = 1usize << l_skip;
+    let n_blocks = h.max(l) / l;
+    let map = CosetMap::<F>::new(l_skip, plan.n_cosets);
+    let slot_w = prog.slot_weights(lambda_pows, eq_3bs, beta_pows);
+    let consts = prog.const_terms(lambda_pows, eq_3bs, beta_pows);
+    let tapes: [Option<Round0Tape<EF>>; 3] = std::array::from_fn(|i| {
+        let tape = prog.tapes[i].as_ref()?;
+        Some(Round0Tape {
+            ops: tape.gpu_ops(),
+            n_regs: tape.n_regs().max(prog.inputs.len() + prog.consts.len()),
+            weights: std::array::from_fn(|kind| {
+                tape.groups(kind)
+                    .iter()
+                    .map(|group| {
+                        group.map(|slot| {
+                            if slot == PAD {
+                                EF::ZERO
+                            } else {
+                                slot_w[kind][slot as usize]
+                            }
+                        })
+                    })
+                    .collect()
+            }),
+        })
+    });
+    // Selector values per block kind (first block, last block, any other) and coset.
+    let sel_block = |x: usize| -> Vec<F> {
+        (0..l)
+            .flat_map(|z| {
+                let row = (x * l + z) % h;
+                [row == 0, row != h - 1, row == h - 1].map(F::from_bool)
+            })
+            .collect()
+    };
+    let kinds = [0, n_blocks - 1, 1.min(n_blocks - 1)];
+    let sel: Vec<F> = kinds
+        .iter()
+        .flat_map(|&x| map.coset_evals(&sel_block(x), 3))
+        .flatten()
+        .collect();
+    let program = Round0Program {
+        l_skip,
+        n_cosets: plan.n_cosets,
+        cols: plan
+            .cols
+            .iter()
+            .map(|&(part, col)| (part as usize, col as usize))
+            .collect(),
+        rot: (0..plan.cols.len())
+            .map(|t| plan.rot_cols.contains(&(t as u32)))
+            .collect(),
+        fills: plan
+            .fills
+            .iter()
+            .map(|f| match *f {
+                Fill::Local(t) => Round0Fill::Local(t as usize),
+                Fill::Rot(t) => Round0Fill::Rot(t as usize),
+                Fill::Sel(s) => Round0Fill::Sel(s),
+            })
+            .collect(),
+        consts: prog.consts.clone(),
+        tapes,
+        tape_of: plan.tape_of.clone(),
+        dif_tw: map.dif_tw.iter().flatten().copied().collect(),
+        dit_tw: map.dit_tw.iter().flatten().copied().collect(),
+        twist: map.twist.iter().flatten().copied().collect(),
+        last: map.last.iter().flatten().copied().collect(),
+        sel,
+    };
+    Some((
+        program,
+        Round0Finish {
+            n_zc: plan.n_zc,
+            n_lu: plan.n_lu,
+            has_logup: plan.has_logup,
+            consts,
+        },
+    ))
+}
+
+/// What the host needs of a [`Round0Program`] to finish a trace's round 0.
+pub(crate) struct Round0Finish<EF> {
+    pub n_zc: usize,
+    pub n_lu: usize,
+    pub has_logup: bool,
+    pub consts: [EF; 3],
 }
 
 // ============================================================================
 // MLE rounds
 // ============================================================================
 
-/// One MLE round of one trace with `num_y` points: the zerocheck, numerator and denominator
-/// evaluations at `X = 1..=sp_deg` before the numerator's normalization, as the original
-/// `sumcheck_round_poly_evals_rm` calls return them. `mats` are the folded trace views in
-/// `view_mats_rowmaj` order, `sels` the folded selectors. `None` for a shape this pass does not
-/// handle.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mle_trace<F, EF>(
-    prog: &Program<F>,
-    mats: &[&RowMajorMatrix<EF>],
-    sels: &RowMajorMatrix<EF>,
+/// How the MLE rounds evaluate one trace: its tape, the points `X = 1..=n_x` it evaluates (the
+/// rest is extrapolated) and the source of each input register.
+pub(crate) struct MlePlan<'p> {
+    pub tape: Option<&'p Tape>,
+    pub n_x: usize,
+    /// Per input register: `(view, column)` of the folded views, or `(usize::MAX, selector)`.
+    pub srcs: Vec<(usize, usize)>,
+}
+
+/// The plan for a trace whose folded views have `widths` columns, in `view_mats_rowmaj` order.
+/// `None` for a shape the fused pass does not handle.
+pub(crate) fn mle_plan<'p, F: Field>(
+    prog: &'p Program<F>,
     needs_next: bool,
-    eq_xi: &[EF],
-    num_y: usize,
+    widths: &[usize],
     sp_deg: usize,
-    lambda_pows: &[EF],
-    eq_3bs: &[EF],
-    beta_pows: &[EF],
-) -> Option<[Vec<EF>; 3]>
-where
-    F: TwoAdicField,
-    EF: ExtensionField<F> + TwoAdicField,
-{
-    let rows = num_y.checked_mul(2)?;
-    if num_y == 0
-        || eq_xi.len() < num_y
-        || sels.width != 3
-        || rows.checked_mul(3) != Some(sels.values.len())
-        || mats
-            .iter()
-            .any(|m| m.width == 0 || rows.checked_mul(m.width) != Some(m.values.len()))
-    {
-        return None;
-    }
+) -> Option<MlePlan<'p>> {
     let has_zc = prog.n_constraints > 0;
     let has_logup = !prog.buses.is_empty();
     let tape_idx = match (has_zc, has_logup) {
@@ -690,7 +873,6 @@ where
         None => 0,
     };
     let n_x = deg.saturating_add(1).min(sp_deg);
-    // Input sources: (matrix, column); `usize::MAX` is the selector matrix.
     let srcs = prog
         .inputs
         .iter()
@@ -704,10 +886,127 @@ where
                 } else {
                     part as usize
                 };
-                (v < mats.len() && (col as usize) < mats[v].width).then_some((v, col as usize))
+                (v < widths.len() && (col as usize) < widths[v]).then_some((v, col as usize))
             }
         })
         .collect::<Option<Vec<_>>>()?;
+    Some(MlePlan { tape, n_x, srcs })
+}
+
+/// The values at `X = 1..=sp_deg` of each sum, from `sum(x, kind)` at `X = x + 1` for
+/// `x < n_x` (before the constant terms `consts`, which this adds): the missing points are
+/// extrapolated.
+pub(crate) fn mle_finish<F, EF>(
+    n_x: usize,
+    sp_deg: usize,
+    consts: [EF; 3],
+    sum: impl Fn(usize, usize) -> EF,
+) -> [Vec<EF>; 3]
+where
+    F: Field,
+    EF: ExtensionField<F>,
+{
+    let extrapolation = (n_x + 1..=sp_deg)
+        .map(|x| lagrange_at::<F>(n_x, x))
+        .collect_vec();
+    std::array::from_fn(|kind| {
+        let mut evals = (0..n_x).map(|x| sum(x, kind) + consts[kind]).collect_vec();
+        for coeffs in &extrapolation {
+            let v = zip(coeffs, &evals[..n_x]).map(|(&c, &e)| e * c).sum();
+            evals.push(v);
+        }
+        evals
+    })
+}
+
+/// The tape of `prog` for the GPU kernel with the proof's weights, the points it evaluates and
+/// the constant terms the host adds. `None` when [`mle_plan`] refuses the shape or the trace
+/// has no tape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_program<F, EF>(
+    prog: &Program<F>,
+    needs_next: bool,
+    widths: &[usize],
+    sp_deg: usize,
+    lambda_pows: &[EF],
+    eq_3bs: &[EF],
+    beta_pows: &[EF],
+) -> Option<(GpuProgram<F, EF>, [EF; 3])>
+where
+    F: Field,
+    EF: ExtensionField<F>,
+{
+    let MlePlan { tape, n_x, srcs } = mle_plan(prog, needs_next, widths, sp_deg)?;
+    let tape = tape?;
+    let slot_w = prog.slot_weights(lambda_pows, eq_3bs, beta_pows);
+    let consts = prog.const_terms(lambda_pows, eq_3bs, beta_pows);
+    let weights = std::array::from_fn(|kind| {
+        tape.groups(kind)
+            .iter()
+            .map(|group| {
+                group.map(|slot| {
+                    if slot == PAD {
+                        EF::ZERO
+                    } else {
+                        slot_w[kind][slot as usize]
+                    }
+                })
+            })
+            .collect()
+    });
+    let program = GpuProgram {
+        ops: tape.gpu_ops(),
+        n_regs: tape.n_regs().max(prog.inputs.len() + prog.consts.len()),
+        inputs: srcs
+            .iter()
+            .map(|&(v, c)| {
+                if v == usize::MAX {
+                    GpuInput::Sel(c as u8)
+                } else {
+                    GpuInput::Col { view: v, col: c }
+                }
+            })
+            .collect(),
+        consts: prog.consts.clone(),
+        weights,
+        n_x,
+    };
+    Some((program, consts))
+}
+
+/// One MLE round of one trace with `num_y` points: the zerocheck, numerator and denominator
+/// evaluations at `X = 1..=sp_deg` before the numerator's normalization, as the original
+/// `sumcheck_round_poly_evals_rm` calls return them. `mats` are the folded trace views in
+/// `view_mats_rowmaj` order, `sels` the folded selectors, `eq_xi` the level of a full eq table
+/// (its `num_y` weights sum to 1). `None` for a shape this pass does not handle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mle_trace<F, EF>(
+    prog: &Program<F>,
+    mats: &[EfMat<'_, EF>],
+    sels: &Sels<EF>,
+    needs_next: bool,
+    eq_xi: &[EF],
+    num_y: usize,
+    sp_deg: usize,
+    lambda_pows: &[EF],
+    eq_3bs: &[EF],
+    beta_pows: &[EF],
+) -> Option<[Vec<EF>; 3]>
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F> + TwoAdicField,
+{
+    let rows = num_y.checked_mul(2)?;
+    if num_y == 0
+        || eq_xi.len() < num_y
+        || mats
+            .iter()
+            .any(|m| m.width == 0 || rows.checked_mul(m.width) != Some(m.values.len()))
+    {
+        return None;
+    }
+    let widths = mats.iter().map(|m| m.width).collect_vec();
+    let MlePlan { tape, n_x, srcs } = mle_plan(prog, needs_next, &widths, sp_deg)?;
 
     let lanes = <F::Packing as PackedValue>::WIDTH;
     let slot_w = prog.slot_weights(lambda_pows, eq_3bs, beta_pows);
@@ -774,14 +1073,16 @@ where
         let mut r0 = vec![EF::ZERO; lanes];
         let mut r1 = vec![EF::ZERO; lanes];
         for (i, &(m, col)) in srcs.iter().enumerate() {
-            let (vals, w) = if m == usize::MAX {
-                (&sels.values, 3)
+            if m == usize::MAX {
+                for (lane, &y) in ys.iter().enumerate() {
+                    (r0[lane], r1[lane]) = sels.pair(col, y, num_y);
+                }
             } else {
-                (&mats[m].values, mats[m].width)
-            };
-            for (lane, &y) in ys.iter().enumerate() {
-                r0[lane] = vals[(2 * y) * w + col];
-                r1[lane] = vals[(2 * y + 1) * w + col];
+                let mat = &mats[m];
+                for (lane, &y) in ys.iter().enumerate() {
+                    r0[lane] = mat.at(2 * y, col);
+                    r1[lane] = mat.at(2 * y + 1, col);
+                }
             }
             let a = EF::ExtensionPacking::from_ext_slice(&r0);
             let b = EF::ExtensionPacking::from_ext_slice(&r1);
@@ -824,22 +1125,9 @@ where
             let acc = s.acc;
         }
     }
-    let eq_sum: EF = eq_xi[..num_y].iter().copied().sum();
-    let extrapolation = (n_x + 1..=sp_deg)
-        .map(|x| lagrange_at::<F>(n_x, x))
-        .collect_vec();
-    Some(std::array::from_fn(|kind| {
-        let mut evals = (0..n_x)
-            .map(|x| {
-                let pe = acc[x * 3 + kind];
-                (0..lanes).map(|i| pe.extract(i)).sum::<EF>() + consts[kind] * eq_sum
-            })
-            .collect_vec();
-        for coeffs in &extrapolation {
-            let v = zip(coeffs, &evals[..n_x]).map(|(&c, &e)| e * c).sum();
-            evals.push(v);
-        }
-        evals
+    Some(mle_finish::<F, EF>(n_x, sp_deg, consts, |x, kind| {
+        let pe = acc[x * 3 + kind];
+        (0..lanes).map(|i| pe.extract(i)).sum::<EF>()
     }))
 }
 

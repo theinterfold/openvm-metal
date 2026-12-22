@@ -1,0 +1,76 @@
+21:05:23 start; load { 27.63 56.49 62.00 }
+21:05:23 example pass 1 log-height 16 OPENVM_METAL=0
+    warm-up: proved and verified in 846.58ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 678.05ms of 3 runs (min 670.13ms, max 683.66ms)
+21:05:26 example pass 1 log-height 16 OPENVM_METAL=1
+    warm-up: proved and verified in 618.76ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 582.70ms of 3 runs (min 554.91ms, max 587.37ms)
+21:05:29 example pass 1 log-height 17 OPENVM_METAL=0
+    warm-up: proved and verified in 1.06s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 975.87ms of 3 runs (min 941.07ms, max 976.68ms)
+21:05:33 example pass 1 log-height 17 OPENVM_METAL=1
+    warm-up: proved and verified in 814.29ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 697.04ms of 3 runs (min 674.85ms, max 750.15ms)
+21:05:36 example pass 1 log-height 18 OPENVM_METAL=0
+    warm-up: proved and verified in 1.59s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 1.44s of 3 runs (min 1.43s, max 1.58s)
+21:05:42 example pass 1 log-height 18 OPENVM_METAL=1
+    warm-up: proved and verified in 1.06s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 917.83ms of 3 runs (min 882.31ms, max 934.48ms)
+21:05:46 example pass 2 log-height 16 OPENVM_METAL=0
+    warm-up: proved and verified in 754.39ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 683.50ms of 3 runs (min 665.18ms, max 739.55ms)
+21:05:49 example pass 2 log-height 16 OPENVM_METAL=1
+    warm-up: proved and verified in 589.24ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 572.76ms of 3 runs (min 569.45ms, max 595.44ms)
+21:05:51 example pass 2 log-height 17 OPENVM_METAL=0
+    warm-up: proved and verified in 1.05s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 958.87ms of 3 runs (min 918.17ms, max 1.02s)
+21:05:55 example pass 2 log-height 17 OPENVM_METAL=1
+    warm-up: proved and verified in 749.63ms
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 712.78ms of 3 runs (min 688.71ms, max 716.32ms)
+21:05:58 example pass 2 log-height 18 OPENVM_METAL=0
+    warm-up: proved and verified in 1.67s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 1.48s of 3 runs (min 1.43s, max 1.51s)
+21:06:04 example pass 2 log-height 18 OPENVM_METAL=1
+    warm-up: proved and verified in 1.04s
+    verification: all 4 proofs verified
+    GPU fallbacks to the CPU: 0
+    prove + verify: median 920.32ms of 3 runs (min 885.78ms, max 936.25ms)
+21:06:08 crisp up pass 1 (8 segments); load { 21.81 50.76 59.59 }
+21:07:51 crisp hz0 pass 1 (8 segments); load { 23.42 43.18 55.65 }
+    [metal] segment 0: ntt 0 merkle 0 whir 0 gkr 0 gkr_input 0 | fallbacks 0
+    [metal] segment 1: ntt 0 merkle 0 whir 0 gkr 0 gkr_input 0 | fallbacks 0
+21:09:14 crisp hz1 pass 1 (8 segments); load { 27.26 40.17 53.35 }
+    [metal] segment 0: ntt 4 merkle 4 whir 3 gkr 1 gkr_input 15 | fallbacks 0
+    [metal] segment 1: ntt 4 merkle 4 whir 3 gkr 1 gkr_input 14 | fallbacks 0
+21:09:33 crisp hz1 pass 2 (8 segments); load { 21.52 38.02 52.27 }
+    [metal] segment 0: ntt 4 merkle 4 whir 3 gkr 1 gkr_input 15 | fallbacks 0
+    [metal] segment 1: ntt 4 merkle 4 whir 3 gkr 1 gkr_input 14 | fallbacks 0
+21:09:53 crisp hz0 pass 2 (8 segments); load { 20.50 36.99 51.65 }
+    [metal] segment 0: ntt 0 merkle 0 whir 0 gkr 0 gkr_input 0 | fallbacks 0
+    [metal] segment 1: ntt 0 merkle 0 whir 0 gkr 0 gkr_input 0 | fallbacks 0
+21:11:17 crisp up pass 2 (8 segments); load { 23.89 33.76 49.00 }
+21:12:57 end; load { 23.75 30.95 46.22 }

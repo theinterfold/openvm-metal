@@ -44,6 +44,7 @@ serde_json.workspace = true
 metrics = { workspace = true, optional = true }
 openvm-metal-common = { workspace = true, optional = true }
 p3-baby-bear = { workspace = true, optional = true }
+p3-bn254 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
@@ -68,7 +69,7 @@ metrics = ["dep:metrics"]
 multi-field-transcript = ["dep:num-bigint"]
 test-utils = []
 # openvm-metal: run selected prover loops on the Apple GPU (same field values as the CPU code).
-metal = ["dep:openvm-metal-common", "dep:p3-baby-bear"]
+metal = ["dep:openvm-metal-common", "dep:p3-baby-bear", "dep:p3-bn254"]
 # openvm-metal tests only: injected Metal failures and OPENVM_METAL_FAULT. Never in a real prover.
 metal-test-hooks = ["metal"]
 lean = ["openvm-codec-derive/lean"] # feature for Lean constraint codegen

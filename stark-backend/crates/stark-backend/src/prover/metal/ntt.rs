@@ -15,7 +15,7 @@
 use std::{any::TypeId, sync::OnceLock, time::Instant};
 
 use openvm_metal_common::{
-    bytes_of, parallel_copy, Arg, Batch, MetalBuffer, MetalContext, MetalError, Pod, PooledBuffer,
+    bytes_of, Arg, Batch, MetalBuffer, MetalContext, MetalError, Pod, PooledBuffer,
 };
 use p3_baby_bear::BabyBear;
 use p3_field::{extension::BinomialExtensionField, PrimeCharacteristicRing, TwoAdicField};
@@ -23,7 +23,8 @@ use p3_util::log2_strict_usize;
 use tracing::info_span;
 
 use super::{
-    fallback, injected_failure, merkle, word, Committed, FailPoint, Path, MERKLE_GPU, NTT_GPU,
+    fallback, injected_failure, merkle, store::PcsStore, word, Committed, FailPoint, GpuHasher,
+    Path, MERKLE_GPU, NTT_GPU,
 };
 use crate::prover::poly::eval_to_coeff_rs_message;
 
@@ -57,7 +58,7 @@ struct NttParams {
 /// Mirrors `PleParams` in ntt.metal.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PleParams {
+pub(super) struct PleParams {
     height: u32,
     width: u32,
     log_chunk: u32,
@@ -74,14 +75,14 @@ pub(super) fn available<F: 'static, EF: 'static>() -> bool {
         && openvm_metal_common::context().is_some_and(|ctx| twiddles(ctx).is_ok())
 }
 
-struct Twiddles {
+pub(super) struct Twiddles {
     lo: MetalBuffer,
     hi: MetalBuffer,
 }
 
 /// The root tables, made once. An error when Plonky3's generators are not all powers of
 /// `two_adic_generator(27)` (then the tables would not give the CPU's roots).
-fn twiddles(ctx: &MetalContext) -> Result<&'static Twiddles, MetalError> {
+pub(super) fn twiddles(ctx: &MetalContext) -> Result<&'static Twiddles, MetalError> {
     static TW: OnceLock<Result<Twiddles, String>> = OnceLock::new();
     TW.get_or_init(|| {
         if BabyBear::TWO_ADICITY != 27 {
@@ -127,11 +128,11 @@ struct Pass {
 
 /// How one batch NTT runs: `n = 2^log_n` rows of `width = K W` words; see the module docs.
 #[derive(Debug)]
-struct NttPlan {
+pub(super) struct NttPlan {
     log_n: u32,
     width: usize,
     src_width: usize,
-    log_big: u32,
+    pub(super) log_big: u32,
     passes: Vec<Pass>,
     /// Columns per threadgroup (one column slice) and threadgroup height.
     bt: usize,
@@ -155,7 +156,12 @@ fn tuning(ctx: &MetalContext) -> (usize, usize) {
 }
 
 /// `None` when the sizes are outside what the shaders handle.
-fn ntt_plan(ctx: &MetalContext, log_n: usize, src_width: usize, log_big: usize) -> Option<NttPlan> {
+pub(super) fn ntt_plan(
+    ctx: &MetalContext,
+    log_n: usize,
+    src_width: usize,
+    log_big: usize,
+) -> Option<NttPlan> {
     if log_n == 0 || log_big < log_n || log_big > 27 || src_width == 0 {
         return None;
     }
@@ -211,7 +217,7 @@ fn ntt_plan(ctx: &MetalContext, log_n: usize, src_width: usize, log_big: usize) 
 /// Encodes the passes. Pass 1 reads the `n x W` source `src`, the others the previous pass's
 /// output; the passes alternate between `bufs[0]` and `bufs[1]`, starting with `bufs[0]`, so
 /// `src` may be `bufs[1]`. Returns the index of the buffer that holds the result.
-fn encode_ntt<'b>(
+pub(super) fn encode_ntt<'b>(
     batch: &mut Batch<'_, 'b>,
     plan: &NttPlan,
     tw: &'b Twiddles,
@@ -261,7 +267,7 @@ fn encode_ntt<'b>(
 
 /// The `L x L` map `eval_to_coeff_rs_message` applies to every chunk (`L = 2^l_skip`), row-major
 /// in Montgomery form, made by running that function on the unit vectors.
-fn ple_matrix(l_skip: usize) -> [u32; 1024] {
+pub(super) fn ple_matrix(l_skip: usize) -> [u32; 1024] {
     let len = 1usize << l_skip;
     let mut mat = [0u32; 1024];
     for k in 0..len {
@@ -277,24 +283,6 @@ fn ple_matrix(l_skip: usize) -> [u32; 1024] {
     mat
 }
 
-/// `len` values of `T` from the start of `buf`, copied on several threads.
-///
-/// # Safety
-/// No GPU work may write `buf` meanwhile, and its first `len * size_of::<T>()` bytes must be
-/// valid `T` values.
-unsafe fn copy_out<T: Copy>(buf: &MetalBuffer, len: usize) -> Vec<T> {
-    let bytes = len * std::mem::size_of::<T>();
-    assert!(bytes <= buf.len(), "openvm-metal: copy past the buffer end");
-    let mut out = Vec::<T>::with_capacity(len);
-    // SAFETY: `out` has room for `len` values, and the buffer holds `bytes` valid bytes of T
-    // (the caller's contract); the ranges do not overlap. All `len` values are written.
-    unsafe {
-        parallel_copy(buf.contents(), out.as_mut_ptr().cast::<u8>(), bytes);
-        out.set_len(len);
-    }
-    out
-}
-
 /// The pass buffer that holds the codeword; the other one goes back to the pool before the tree.
 fn keep(bufs: [PooledBuffer; 2], result: usize) -> PooledBuffer {
     let [a, b] = bufs;
@@ -305,62 +293,22 @@ fn keep(bufs: [PooledBuffer; 2], result: usize) -> PooledBuffer {
     }
 }
 
-/// Builds the Merkle tree of `rows` on the GPU while the host copies them out.
-fn tree_and_copy<T: Copy + Send>(
+/// The plans for a commit of a column-major `height x width` evaluation matrix: the NTT's, and
+/// the Merkle tree's when `gpu` names a hash to build it with (else the caller hashes the
+/// codeword). `None` when it is not for the GPU.
+pub(super) fn commit_plans<D>(
     ctx: &'static MetalContext,
-    mplan: &merkle::MerklePlan,
-    rows: &MetalBuffer,
-    len: usize,
-    width: usize,
-    height: usize,
-    rows_per_query: usize,
-) -> Result<(Vec<T>, merkle::GpuTree), MetalError> {
-    let start = Instant::now();
-    // SAFETY (copy_out): the tree kernels only read `rows`, and the callers pass the type the
-    // NTT wrote (BabyBear words, or extension values of four of them).
-    let copy = || (unsafe { copy_out::<T>(rows, len) }, start.elapsed());
-    std::thread::scope(|scope| {
-        // If the OS has no thread to spare, the copy runs here after the tree.
-        let thread = std::thread::Builder::new()
-            .name("openvm-metal-copy".into())
-            .spawn_scoped(scope, copy);
-        let tree = merkle::encode_tree(ctx, mplan, rows, width, height, rows_per_query);
-        let tree_time = start.elapsed();
-        let (values, copy_time) = match thread {
-            Ok(handle) => handle
-                .join()
-                .map_err(|_| MetalError("the codeword copy panicked".into()))?,
-            Err(e) => {
-                tracing::debug!("openvm-metal: no copy thread ({e}); copying after the tree");
-                copy()
-            }
-        };
-        tracing::debug!(
-            tree_ms = tree_time.as_secs_f64() * 1e3,
-            copy_ms = copy_time.as_secs_f64() * 1e3,
-            "metal_tree_and_copy"
-        );
-        Ok((values, tree?))
-    })
-}
-
-pub(super) fn rs_commit<F: Copy + Send + Sync + 'static>(
-    evals: &[F],
+    gpu: Option<GpuHasher<'_, D>>,
     height: usize,
     width: usize,
     l_skip: usize,
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<Committed<F, F>> {
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
-        return None;
-    }
-    let ctx = openvm_metal_common::context()?;
+) -> Option<(NttPlan, Option<merkle::MerklePlan<D>>)> {
     // log_blowup first: it is cast and shifted below. Codewords stop at 2^27 rows anyway.
     if log_blowup > 27
         || width == 0
         || !height.is_power_of_two()
-        || height.checked_mul(width) != Some(evals.len())
         || l_skip > MAX_LOG_CHUNK
         || height < (1 << l_skip)
         || height > u32::MAX as usize
@@ -373,17 +321,153 @@ pub(super) fn rs_commit<F: Copy + Send + Sync + 'static>(
     }
     let log_n = log2_strict_usize(height);
     let plan = ntt_plan(ctx, log_n, width, log_n + log_blowup)?;
-    let mplan = merkle::plan::<F>(
-        ctx,
-        codeword_height * width,
-        width,
-        codeword_height,
-        rows_per_query,
-    )?;
+    let mplan = match gpu {
+        Some(gpu) => Some(merkle::plan(
+            ctx,
+            gpu,
+            codeword_height * width,
+            width,
+            codeword_height,
+            rows_per_query,
+        )?),
+        None => None,
+    };
+    Some((plan, mplan))
+}
+
+/// Everything the commit's command buffer reads and writes besides its source.
+pub(super) struct CommitBufs<D> {
+    /// The two pass buffers; the codeword ends up in one of them.
+    pub(super) passes: [PooledBuffer; 2],
+    /// The Merkle tree's buffers, if the GPU builds the tree.
+    pub(super) tree: Option<merkle::TreeBufs<D>>,
+}
+
+impl<D: Copy> CommitBufs<D> {
+    pub(super) fn new(
+        ctx: &'static MetalContext,
+        plan: &NttPlan,
+        mplan: Option<&merkle::MerklePlan<D>>,
+    ) -> Result<Self, MetalError> {
+        Ok(Self {
+            passes: [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?],
+            tree: mplan
+                .map(|mplan| merkle::tree_bufs(ctx, mplan, 1 << plan.log_big))
+                .transpose()?,
+        })
+    }
+
+    /// Fails when a test asked the GPU hashing of this commit to fail (BN254 trees only; the
+    /// BabyBear tree has its own failure points).
+    pub(super) fn check_tree(&self) -> Result<(), MetalError> {
+        self.tree.as_ref().map_or(Ok(()), merkle::check_tree)
+    }
+
+    /// The codeword and the tree's kept layers (if the GPU built the tree), after the GPU work
+    /// finished.
+    ///
+    /// # Safety
+    /// `result` is what [`encode_commit`] returned for these buffers, and `T` is the type of the
+    /// codeword values (`len` of them).
+    pub(super) unsafe fn finish<T>(self, result: usize, len: usize) -> Committed<T, D> {
+        let codeword = keep(self.passes, result);
+        let layers = self
+            .tree
+            .map(|tree| merkle::finish_tree(tree).into_layers());
+        // SAFETY: the caller's contract: `len` values of `T` that no GPU work writes any more.
+        Committed {
+            rows: unsafe { PcsStore::from_pooled(codeword, len) },
+            layers,
+        }
+    }
+}
+
+/// Records the PLE map of the column-major `height x width` matrix `src`, the NTT passes and the
+/// Merkle tree of the codeword. Returns the index of the pass buffer that holds the codeword.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_commit<'b, D>(
+    batch: &mut Batch<'_, 'b>,
+    plan: &NttPlan,
+    tw: &'b Twiddles,
+    ple: &[u32; 1024],
+    src: &'b MetalBuffer,
+    bufs: &'b CommitBufs<D>,
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    rows_per_query: usize,
+) -> usize {
+    let chunk = 1usize << l_skip;
+    let prm = PleParams {
+        height: height as u32,
+        width: width as u32,
+        log_chunk: l_skip as u32,
+    };
+    // SAFETY: one thread per (chunk, column) reads its chunk of `src` (height * width words)
+    // and writes `chunk` words of passes[1], which holds n * K * W >= height * width words.
+    unsafe {
+        batch.dispatch(
+            "ple_rows",
+            &[
+                Arg::Buf(src, 0),
+                Arg::Buf(&bufs.passes[1], 0),
+                Arg::Bytes(&bytes_of(ple)[..chunk * chunk * 4]),
+                Arg::Bytes(bytes_of(&prm)),
+            ],
+            (height / chunk) * width,
+        )
+    };
+    let result = encode_ntt(
+        batch,
+        plan,
+        tw,
+        &bufs.passes[1],
+        [&bufs.passes[0], &bufs.passes[1]],
+    );
+    if let Some(tree) = &bufs.tree {
+        merkle::encode_tree_in(
+            batch,
+            tree,
+            &bufs.passes[result],
+            width,
+            height << (plan.log_big - plan.log_n),
+            rows_per_query,
+        );
+    }
+    result
+}
+
+/// Counts a finished GPU commit: the RS encoding, and the Merkle tree if the GPU built it.
+pub(super) fn count_commit(tree: bool) {
+    NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tree {
+        MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The RS encoding of the column-major `height x width` evaluation matrix `evals`, and its Merkle
+/// tree when `gpu` is a hash the GPU runs; see [`Committed`].
+pub(super) fn rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_, D>>,
+    evals: &[F],
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    log_blowup: usize,
+    rows_per_query: usize,
+) -> Option<Committed<F, D>> {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
+        return None;
+    }
+    let ctx = openvm_metal_common::context()?;
+    if height.checked_mul(width) != Some(evals.len()) {
+        return None;
+    }
+    let (plan, mplan) = commit_plans(ctx, gpu, height, width, l_skip, log_blowup, rows_per_query)?;
     match gpu_rs_commit(
         ctx,
         &plan,
-        &mplan,
+        mplan.as_ref(),
         evals,
         height,
         width,
@@ -391,8 +475,7 @@ pub(super) fn rs_commit<F: Copy + Send + Sync + 'static>(
         rows_per_query,
     ) {
         Ok(out) => {
-            NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_commit(out.layers.is_some());
             Some(out)
         }
         Err(e) => {
@@ -403,22 +486,21 @@ pub(super) fn rs_commit<F: Copy + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gpu_rs_commit<F: Copy + Send + Sync + 'static>(
+fn gpu_rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
     ctx: &'static MetalContext,
     plan: &NttPlan,
-    mplan: &merkle::MerklePlan,
+    mplan: Option<&merkle::MerklePlan<D>>,
     evals: &[F],
     height: usize,
     width: usize,
     l_skip: usize,
     rows_per_query: usize,
-) -> Result<Committed<F, F>, MetalError> {
+) -> Result<Committed<F, D>, MetalError> {
     let codeword_height = 1usize << plan.log_big;
     let _span = info_span!("rs_metal", width, height, codeword_height).entered();
     injected_failure(FailPoint::Ntt)?;
     let tw = twiddles(ctx)?;
     let mat = ple_matrix(l_skip);
-    let chunk = 1usize << l_skip;
     // SAFETY: F is BabyBear (checked by the caller), a repr(transparent) u32.
     let words = unsafe { std::slice::from_raw_parts(evals.as_ptr().cast::<u32>(), evals.len()) };
     let start = Instant::now();
@@ -427,52 +509,38 @@ fn gpu_rs_commit<F: Copy + Send + Sync + 'static>(
         view_ms = start.elapsed().as_secs_f64() * 1e3,
         "rs_metal_input"
     );
-    let bufs = [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?];
+    let bufs = CommitBufs::new(ctx, plan, mplan)?;
     let mut result = 0;
     let gpu = ctx.run(|batch| {
-        let prm = PleParams {
-            height: height as u32,
-            width: width as u32,
-            log_chunk: l_skip as u32,
-        };
-        // SAFETY: one thread per (chunk, column) reads its chunk of `src` (height * width words)
-        // and writes `chunk` words of bufs[1], which holds n * K * W >= height * width words.
-        unsafe {
-            batch.dispatch(
-                "ple_rows",
-                &[
-                    Arg::Buf(&src, 0),
-                    Arg::Buf(&bufs[1], 0),
-                    Arg::Bytes(&bytes_of(&mat)[..chunk * chunk * 4]),
-                    Arg::Bytes(bytes_of(&prm)),
-                ],
-                (height / chunk) * width,
-            )
-        };
-        result = encode_ntt(batch, plan, tw, &bufs[1], [&bufs[0], &bufs[1]]);
+        result = encode_commit(
+            batch,
+            plan,
+            tw,
+            &mat,
+            &src,
+            &bufs,
+            height,
+            width,
+            l_skip,
+            rows_per_query,
+        );
     })?;
-    tracing::debug!(gpu_ms = gpu * 1e3, "rs_metal_ntt");
+    tracing::debug!(gpu_ms = gpu * 1e3, "rs_metal_gpu");
     drop(src);
-    let codeword = keep(bufs, result);
-    let (rows, tree) = tree_and_copy::<F>(
-        ctx,
-        mplan,
-        &codeword,
-        codeword_height * width,
-        width,
-        codeword_height,
-        rows_per_query,
-    )?;
-    drop(codeword);
-    Ok((rows, tree.layers()))
+    bufs.check_tree()?;
+    // SAFETY: the GPU work finished; the codeword holds codeword_height * width BabyBear values.
+    Ok(unsafe { bufs.finish::<F>(result, codeword_height * width) })
 }
 
-pub(super) fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+/// WHIR's `g` codeword of the extension coefficients `coeffs` zero-padded to `2^log_rows`, and its
+/// Merkle tree (one extension value per row) when `gpu` is a hash the GPU runs.
+pub(super) fn ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_, D>>,
     coeffs: &[EF],
     log_rows: usize,
     rows_per_query: usize,
-) -> Option<Committed<F, EF>> {
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>() || TypeId::of::<EF>() != TypeId::of::<Ef4>() {
+) -> Option<Committed<EF, D>> {
+    if TypeId::of::<EF>() != TypeId::of::<Ef4>() {
         return None;
     }
     let ctx = openvm_metal_common::context()?;
@@ -485,11 +553,13 @@ pub(super) fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sy
     }
     let log_n = log2_strict_usize(coeffs.len());
     let plan = ntt_plan(ctx, log_n, 4, log_rows)?;
-    let mplan = merkle::plan::<F>(ctx, rows * 4, 4, rows, rows_per_query)?;
-    match gpu_ef4_codeword(ctx, &plan, &mplan, coeffs, rows_per_query) {
+    let mplan = match gpu {
+        Some(gpu) => Some(merkle::plan(ctx, gpu, rows * 4, 4, rows, rows_per_query)?),
+        None => None,
+    };
+    match gpu_ef4_codeword(ctx, &plan, mplan.as_ref(), coeffs, rows_per_query) {
         Ok(out) => {
-            NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_commit(out.layers.is_some());
             Some(out)
         }
         Err(e) => {
@@ -499,31 +569,51 @@ pub(super) fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sy
     }
 }
 
-fn gpu_ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+fn gpu_ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
     ctx: &'static MetalContext,
     plan: &NttPlan,
-    mplan: &merkle::MerklePlan,
+    mplan: Option<&merkle::MerklePlan<D>>,
     coeffs: &[EF],
     rows_per_query: usize,
-) -> Result<Committed<F, EF>, MetalError> {
+) -> Result<Committed<EF, D>, MetalError> {
     let rows = 1usize << plan.log_big;
     let _span = info_span!("whir_codeword_metal", coeffs = coeffs.len(), rows).entered();
     injected_failure(FailPoint::Ntt)?;
-    let tw = twiddles(ctx)?;
     // SAFETY: EF is BinomialExtensionField<BabyBear, 4> (checked by the caller), #[repr(C)] over
     // [BabyBear; 4], so the values are 4 * len Montgomery words.
     let words =
         unsafe { std::slice::from_raw_parts(coeffs.as_ptr().cast::<u32>(), coeffs.len() * 4) };
     let src = ctx.buffer_view(words)?;
-    let bufs = [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?];
+    // SAFETY: the GPU work finished inside; the codeword holds `rows` EF values.
+    let out = unsafe { codeword_from(ctx, plan, mplan, &src, rows_per_query)? };
+    drop(src);
+    Ok(out)
+}
+
+/// The codeword of the extension coefficients in `src` and its tree, in one command buffer.
+///
+/// # Safety
+/// `src` holds `2^log_n` extension values (the plan's `n` rows of 4 words), and `EF` is BabyBear's
+/// degree-4 extension.
+unsafe fn codeword_from<EF, D: Copy>(
+    ctx: &'static MetalContext,
+    plan: &NttPlan,
+    mplan: Option<&merkle::MerklePlan<D>>,
+    src: &MetalBuffer,
+    rows_per_query: usize,
+) -> Result<Committed<EF, D>, MetalError> {
+    let rows = 1usize << plan.log_big;
+    let tw = twiddles(ctx)?;
+    let bufs = CommitBufs::new(ctx, plan, mplan)?;
     let mut result = 0;
     let gpu = ctx.run(|batch| {
-        result = encode_ntt(batch, plan, tw, &src, [&bufs[0], &bufs[1]]);
+        result = encode_ntt(batch, plan, tw, src, [&bufs.passes[0], &bufs.passes[1]]);
+        if let Some(tree) = &bufs.tree {
+            merkle::encode_tree_in(batch, tree, &bufs.passes[result], 4, rows, rows_per_query);
+        }
     })?;
-    tracing::debug!(gpu_ms = gpu * 1e3, "whir_codeword_ntt");
-    drop(src);
-    let codeword = keep(bufs, result);
-    let (values, tree) = tree_and_copy::<EF>(ctx, mplan, &codeword, rows, 4, rows, rows_per_query)?;
-    drop(codeword);
-    Ok((values, tree.layers()))
+    tracing::debug!(gpu_ms = gpu * 1e3, "whir_codeword_gpu");
+    bufs.check_tree()?;
+    // SAFETY: the GPU work finished; the codeword is `rows` extension values.
+    Ok(unsafe { bufs.finish::<EF>(result, rows) })
 }

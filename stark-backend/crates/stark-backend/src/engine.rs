@@ -78,10 +78,7 @@ where
         // openvm-metal: engines that override this method (CUDA) keep their own model.
         config.metal_gkr =
             crate::prover::metal::gkr_on_gpu::<<Self::SC as StarkProtocolConfig>::EF>();
-        config.metal_merkle = crate::prover::metal::merkle_on_gpu::<
-            <Self::SC as StarkProtocolConfig>::F,
-            <Self::SC as StarkProtocolConfig>::Digest,
-        >();
+        config.metal_merkle = crate::prover::metal::merkle_on_gpu(self.config().hasher());
         config.metal_ntt = crate::prover::metal::ntt_on_gpu::<
             <Self::SC as StarkProtocolConfig>::F,
             <Self::SC as StarkProtocolConfig>::EF,

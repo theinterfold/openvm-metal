@@ -13,7 +13,7 @@ use openvm_stark_backend::{
     proof::{MerkleProof, WhirProof},
     prover::{
         error::WhirProverError,
-        metal::{whir_start, WhirState},
+        metal::{whir_start, DigestLayers, WhirState},
         poly::{evals_eq_hypercube, evals_mobius_eq_hypercube, Mle},
         MatrixDimensions,
     },
@@ -29,8 +29,8 @@ use tracing::instrument;
 use crate::{
     device::eval_to_coeff_cpu,
     merkle::{
-        build_digest_layers, build_digest_layers_packed_babybear, hash_rows_packed_babybear,
-        hash_rows_with_padding, metal_digest_layers, reinterpret_vec, CpuMerkleTree,
+        build_digest_layers, cpu_digest_layers, hash_rows_packed_babybear, hash_rows_with_padding,
+        metal_digest_layers, reinterpret_vec, same_layers, CpuMerkleTree,
     },
     pcs_data::StoredMatrix,
     two_adic::DftTwiddles,
@@ -198,7 +198,7 @@ where
                 tracing::info_span!("whir_dft_merkle", round = whir_round).in_scope(|| {
                     // openvm-metal: the codeword and its tree on the GPU when available.
                     if let Some(tree) =
-                        metal_g_tree::<SC>(g_coeffs, log_rs_domain_size - 1, 1 << k_whir)
+                        metal_g_tree::<SC>(hasher, g_coeffs, log_rs_domain_size - 1, 1 << k_whir)
                     {
                         return tree;
                     }
@@ -402,9 +402,11 @@ where
     Some(f)
 }
 
-/// openvm-metal: WHIR's `g` codeword (`coeffs` zero-padded to `2^log_rows`, DFT) and its Merkle
-/// tree on the GPU. `None`: use the CPU code.
+/// openvm-metal: WHIR's `g` codeword (`coeffs` zero-padded to `2^log_rows`, DFT) on the GPU, and
+/// its Merkle tree when the GPU has `hasher`'s hash (else the CPU hashes the GPU's codeword).
+/// `None`: use the CPU code.
 fn metal_g_tree<SC>(
+    hasher: &SC::Hasher,
     coeffs: &[SC::EF],
     log_rows: usize,
     rows_per_query: usize,
@@ -414,17 +416,31 @@ where
     SC::F: TwoAdicField + Ord,
     SC::EF: TwoAdicField + ExtensionField<SC::F> + Ord,
 {
-    use std::any::TypeId;
-    if TypeId::of::<SC::F>() != TypeId::of::<BabyBear>()
-        || TypeId::of::<SC::Digest>() != TypeId::of::<[BabyBear; 8]>()
-    {
+    if std::any::TypeId::of::<SC::F>() != std::any::TypeId::of::<BabyBear>() {
         return None;
     }
-    let (g_rs, layers) = openvm_stark_backend::prover::metal::ef4_codeword::<BabyBear, SC::EF>(
+    let out = openvm_stark_backend::prover::metal::ef4_codeword::<SC::EF, SC::Digest>(
+        openvm_stark_backend::prover::metal::gpu_hasher(hasher),
         coeffs,
         log_rows,
         rows_per_query,
     )?;
+    let g_rs = out.rows;
+    // SAFETY: ef4_codeword returned Some, so SC::EF is BinomialExtensionField<BabyBear, 4>,
+    // #[repr(C)] over [BabyBear; 4], so the codeword is 4 BabyBear values per row (and SC::F is
+    // BabyBear, since the field of the Merkle hasher's leaves is the GPU hash's).
+    let bb_rows: &[SC::F] =
+        unsafe { std::slice::from_raw_parts(g_rs.as_ptr().cast::<SC::F>(), g_rs.len() * 4) };
+    let layers = match out.layers {
+        Some(layers) => layers,
+        None => DigestLayers::from_vecs(cpu_digest_layers(
+            hasher,
+            bb_rows,
+            4,
+            g_rs.len(),
+            rows_per_query,
+        )),
+    };
     if openvm_stark_backend::prover::metal::check_enabled() {
         let _span = tracing::info_span!("whir_codeword_metal_check").entered();
         let mut cpu = coeffs.to_vec();
@@ -434,16 +450,18 @@ where
             cpu[..] == g_rs[..],
             "whir_codeword_metal_check: GPU codeword differs"
         );
-        // SAFETY: ef4_codeword returned Some, so SC::EF is BinomialExtensionField<BabyBear, 4>,
-        // #[repr(C)] over [BabyBear; 4].
-        let bb_vals: &[BabyBear] =
-            unsafe { std::slice::from_raw_parts(cpu.as_ptr().cast::<BabyBear>(), cpu.len() * 4) };
-        let cpu_layers = build_digest_layers_packed_babybear(
-            hash_rows_packed_babybear(bb_vals, 4, cpu.len(), cpu.len()),
+        // SAFETY: as above.
+        let cpu_bb: &[SC::F] =
+            unsafe { std::slice::from_raw_parts(cpu.as_ptr().cast::<SC::F>(), cpu.len() * 4) };
+        let cpu_layers = DigestLayers::from_vecs(cpu_digest_layers(
+            hasher,
+            cpu_bb,
+            4,
+            cpu.len(),
             rows_per_query,
-        );
+        ));
         assert!(
-            cpu_layers == layers.to_vecs(),
+            same_layers(&cpu_layers, &layers),
             "whir_codeword_metal_check: GPU Merkle layers differ"
         );
         tracing::info!(
@@ -451,12 +469,8 @@ where
             "whir_codeword_metal_check: Metal matches CPU"
         );
     }
-    // SAFETY: SC::Digest is [BabyBear; 8] (checked above). The codeword values are 4 BabyBear
-    // words each; `tree_from_gpu` wants BabyBear-typed storage of width 1 values, so the EF-typed
-    // store is built here instead.
-    let layers = unsafe { layers.cast::<SC::Digest>() };
     let backing_matrix = StoredMatrix::new(g_rs, 1);
-    // SAFETY: the GPU layers are the Merkle tree of `g_rs` (OPENVM_METAL_CHECK tests this).
+    // SAFETY: the layers are the Merkle tree of `g_rs` (OPENVM_METAL_CHECK tests this).
     Some(unsafe { CpuMerkleTree::from_stores(backing_matrix, layers, rows_per_query) })
 }
 
@@ -876,9 +890,8 @@ where
         let base_vals: &[SC::F] = unsafe {
             std::slice::from_raw_parts(g_rs.as_ptr().cast::<SC::F>(), height * EF4_WIDTH)
         };
-        tracing::info_span!("merkle_tree").in_scope(|| {
-            metal_digest_layers::<SC::F, SC::Digest>(base_vals, EF4_WIDTH, height, rows_per_query)
-        })
+        tracing::info_span!("merkle_tree")
+            .in_scope(|| metal_digest_layers(hasher, base_vals, EF4_WIDTH, height, rows_per_query))
     })
     .flatten();
     if let Some(layers) = metal_layers {

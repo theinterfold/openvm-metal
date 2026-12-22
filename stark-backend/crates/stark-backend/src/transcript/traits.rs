@@ -75,6 +75,13 @@ where
         None
     }
 
+    /// For a BN254 width-3, rate-2 duplex sponge transcript over BabyBear values (packed 8 to an
+    /// element): what a GPU needs to search witnesses (see [`grind_on_gpu`]). `None` for any other
+    /// transcript.
+    fn pow_bn254_input(&self) -> Option<Bn254PowInput> {
+        None
+    }
+
     /// Finds a proof-of-work witness `w` such that [`Self::check_witness`]`(bits, w)` holds, by
     /// brute force over the base field.
     #[instrument(name = "grind_pow", skip_all)]
@@ -99,20 +106,40 @@ where
     }
 }
 
+/// The state of a BN254 sponge transcript (`MultiFieldTranscript` with a width-3, rate-2 sponge
+/// over BabyBear values packed 8 to an element) at the start of a proof-of-work check: the witness
+/// is observed after `pending`, packed into the element at `slot`, and the next sample is element 1
+/// of one permutation of the state with that element replaced, reduced modulo the BabyBear prime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bn254PowInput {
+    /// Canonical value of each sponge element, as 8 little-endian 32-bit limbs.
+    pub state: [[u32; 8]; 3],
+    /// The absorb slot of the packed element, below 2.
+    pub slot: usize,
+    /// Canonical BabyBear values observed since the last absorbed element (fewer than 8); the
+    /// witness is packed after them.
+    pub pending: Vec<u32>,
+}
+
 /// Searches a proof-of-work witness on the GPU (openvm-metal) for a transcript that exposes its
-/// permutation input through [`FiatShamirTranscript::pow_sponge_input`]. The witness is the
-/// smallest one and is checked with [`FiatShamirTranscript::check_witness`] on a copy of the
-/// transcript; only then does `transcript` advance past it. `None` leaves `transcript` untouched
-/// and means the caller grinds on the CPU: Metal is off, the transcript is not a BabyBear
-/// Poseidon2 sponge, `bits` is too small for the GPU, or the GPU failed or found a witness the
-/// transcript rejects.
+/// permutation input through [`FiatShamirTranscript::pow_sponge_input`] or
+/// [`FiatShamirTranscript::pow_bn254_input`]. The witness is the smallest one and is checked with
+/// [`FiatShamirTranscript::check_witness`] on a copy of the transcript; only then does
+/// `transcript` advance past it. `None` leaves `transcript` untouched and means the caller grinds
+/// on the CPU: Metal is off, the transcript is not a BabyBear or BN254 Poseidon2 sponge, `bits`
+/// is too small for the GPU, or the GPU failed or found a witness the transcript rejects.
 pub fn grind_on_gpu<SC, T>(transcript: &mut T, bits: usize) -> Option<SC::F>
 where
     SC: StarkProtocolConfig,
     T: FiatShamirTranscript<SC>,
 {
-    let (state, slot) = transcript.pow_sponge_input()?;
-    let witness = crate::prover::metal::grind_babybear(&state, slot, bits)?;
+    let witness = if let Some((state, slot)) = transcript.pow_sponge_input() {
+        crate::prover::metal::grind_babybear(&state, slot, bits)?
+    } else {
+        let input = transcript.pow_bn254_input()?;
+        let witness = crate::prover::metal::grind_bn254(&input, bits)?;
+        SC::F::from_u64(u64::from(witness))
+    };
     let mut probe = transcript.clone();
     if !probe.check_witness(bits, witness) {
         tracing::warn!("openvm-metal: the GPU proof-of-work witness is rejected, using the CPU");

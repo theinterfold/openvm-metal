@@ -10,7 +10,7 @@ use openvm_stark_backend::{
     p3_field::PrimeCharacteristicRing,
     p3_matrix::dense::RowMajorMatrix,
     prover::{
-        metal::{stack_commit, stats},
+        metal::{stack_commit, stats, GpuHasher},
         stacked_pcs::{rs_code_matrix, stacked_matrix, StackedLayout},
         ColMajorMatrix, MatrixDimensions, TraceCommitter,
     },
@@ -126,8 +126,14 @@ fn stack_commit_matches_reference() {
 
         poison();
         let before = stats();
-        let out = stack_commit(&views, &layout, log_blowup, rpq)
-            .unwrap_or_else(|| panic!("the GPU path declined: {what}"));
+        let out = stack_commit::<BabyBear, Digest>(
+            Some(GpuHasher::BabyBear),
+            &views,
+            &layout,
+            log_blowup,
+            rpq,
+        )
+        .unwrap_or_else(|| panic!("the GPU path declined: {what}"));
         let after = stats();
         assert_eq!(after.ntt_gpu - before.ntt_gpu, 1, "{what}");
         assert_eq!(after.merkle_gpu - before.merkle_gpu, 1, "{what}");
@@ -139,7 +145,10 @@ fn stack_commit_matches_reference() {
         assert!(out.codeword[..] == expected[..], "codeword, {what}");
         let codeword_height = q.height() << log_blowup;
         let layers = reference_layers(&expected, q.width(), codeword_height, rpq);
-        assert!(out.layers.to_vecs() == layers, "Merkle layers, {what}");
+        assert!(
+            out.layers.unwrap().to_vecs() == layers,
+            "Merkle layers, {what}"
+        );
     }
 }
 

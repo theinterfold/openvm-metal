@@ -259,44 +259,95 @@ pub(crate) fn hash_rows_packed_babybear(
     digests
 }
 
-/// openvm-metal: the leaf hashes and all digest layers on the GPU, for BabyBear Poseidon2 when
-/// Metal is on and the tree is large enough. `None`: use the CPU code.
-pub(crate) fn metal_digest_layers<F: 'static, D: 'static>(
-    vals: &[F],
+/// Whether two digest slices hold the same values. Digests are plain values without padding.
+fn same_digests<D: Copy>(a: &[D], b: &[D]) -> bool {
+    a.len() == b.len() && {
+        // SAFETY: `D` is a digest of field elements (BabyBear words or BN254 limbs): all bytes
+        // are initialised.
+        let bytes = |s: &[D]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s))
+        };
+        bytes(a) == bytes(b)
+    }
+}
+
+/// Whether two sets of digest layers hold the same values.
+pub(crate) fn same_layers<D: Copy>(a: &DigestLayers<D>, b: &DigestLayers<D>) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_digests(x, y))
+}
+
+/// The leaf hashes of `codeword_height` rows of `width` values in `rm_vals` and the digest layers
+/// above them, on the CPU: packed SIMD for BabyBear Poseidon2, `hasher` otherwise.
+pub(crate) fn cpu_digest_layers<F, H>(
+    hasher: &H,
+    rm_vals: &[F],
+    width: usize,
+    codeword_height: usize,
+    rows_per_query: usize,
+) -> Vec<Vec<H::Digest>>
+where
+    F: TwoAdicField + Ord + 'static,
+    H: MerkleHasher<F = F>,
+{
+    // Phase 4: Hash rows — use packed SIMD for BabyBear, scalar fallback otherwise.
+    let num_leaves = codeword_height.next_power_of_two();
+    let row_hashes: Vec<H::Digest> = tracing::info_span!("row_hash").in_scope(|| {
+        use std::any::TypeId;
+        if TypeId::of::<F>() == TypeId::of::<BabyBear>()
+            && TypeId::of::<H::Digest>() == TypeId::of::<[BabyBear; 8]>()
+        {
+            let bb_vals: &[BabyBear] = unsafe {
+                std::slice::from_raw_parts(rm_vals.as_ptr().cast::<BabyBear>(), rm_vals.len())
+            };
+            let bb_digests = hash_rows_packed_babybear(bb_vals, width, codeword_height, num_leaves);
+            unsafe { reinterpret_vec(bb_digests) }
+        } else {
+            let zero_row = vec![F::ZERO; width];
+            hash_rows_with_padding(
+                num_leaves,
+                codeword_height,
+                |r| hasher.hash_slice(&rm_vals[r * width..(r + 1) * width]),
+                || hasher.hash_slice(&zero_row),
+            )
+        }
+    });
+
+    // Phase 5: Build Merkle digest layers.
+    tracing::info_span!("digest_layers")
+        .in_scope(|| build_digest_layers::<F, H>(row_hashes, rows_per_query, hasher))
+}
+
+/// openvm-metal: the leaf hashes and all digest layers on the GPU, when `hasher` has a GPU hash
+/// (BabyBear Poseidon2, or BN254 Poseidon2 with declared constants), Metal is on and the tree is
+/// large enough. `None`: use the CPU code.
+pub(crate) fn metal_digest_layers<H: MerkleHasher>(
+    hasher: &H,
+    vals: &[H::F],
     width: usize,
     height: usize,
     rows_per_query: usize,
-) -> Option<Vec<Vec<D>>> {
-    use std::any::TypeId;
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>()
-        || TypeId::of::<D>() != TypeId::of::<[BabyBear; 8]>()
-    {
-        return None;
-    }
-    // SAFETY: F is BabyBear (checked above).
-    let bb_vals: &[BabyBear] =
-        unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<BabyBear>(), vals.len()) };
-    let layers =
-        openvm_stark_backend::prover::metal::merkle_layers(bb_vals, width, height, rows_per_query)?;
+) -> Option<Vec<Vec<H::Digest>>>
+where
+    H::F: TwoAdicField + Ord,
+{
+    let gpu = openvm_stark_backend::prover::metal::gpu_hasher(hasher)?;
+    let layers = openvm_stark_backend::prover::metal::merkle_layers::<H::F, H::Digest>(
+        gpu,
+        vals,
+        width,
+        height,
+        rows_per_query,
+    )?;
     if openvm_stark_backend::prover::metal::check_enabled() {
         let _span = tracing::info_span!("merkle_metal_check").entered();
-        let cpu = build_digest_layers_packed_babybear(
-            hash_rows_packed_babybear(bb_vals, width, height, height),
-            rows_per_query,
-        );
+        let cpu = cpu_digest_layers(hasher, vals, width, height, rows_per_query);
         assert!(
-            cpu == layers,
+            cpu.len() == layers.len() && cpu.iter().zip(&layers).all(|(a, b)| same_digests(a, b)),
             "merkle_metal_check: GPU Merkle layers differ (width {width}, height {height})"
         );
         tracing::info!(width, height, "merkle_metal_check: Metal matches CPU");
     }
-    // SAFETY: D is [BabyBear; 8] (checked above).
-    Some(
-        layers
-            .into_iter()
-            .map(|layer| unsafe { reinterpret_vec(layer) })
-            .collect(),
-    )
+    Some(layers)
 }
 
 /// Build Merkle digest layers from row hashes, dispatching to packed SIMD for
@@ -368,9 +419,10 @@ where
     F: TwoAdicField + Ord + 'static,
     H: MerkleHasher<F = F>,
 {
-    // openvm-metal: the encoding and the tree on the GPU when available.
+    // openvm-metal: the encoding (and the tree, when the GPU has the hash) on the GPU when
+    // available.
     if let Some(tree) =
-        metal_rs_encode_and_merkle::<F, H::Digest>(l_skip, log_blowup, eval_matrix, rows_per_query)
+        metal_rs_encode_and_merkle(hasher, l_skip, log_blowup, eval_matrix, rows_per_query)
     {
         return tree;
     }
@@ -379,40 +431,15 @@ where
     let width = eval_matrix.width();
     let rm_result = rs_codeword_cpu(l_skip, log_blowup, eval_matrix);
 
-    // Phase 4: Hash rows — use packed SIMD for BabyBear, scalar fallback otherwise.
-    let num_leaves = codeword_height.next_power_of_two();
     let rm_vals = &rm_result.values;
     // openvm-metal: phases 4 and 5 on the GPU when available.
     if let Some(digest_layers) =
-        metal_digest_layers::<F, H::Digest>(rm_vals, width, codeword_height, rows_per_query)
+        metal_digest_layers(hasher, rm_vals, width, codeword_height, rows_per_query)
     {
         // SAFETY: as below; the GPU layers equal the CPU layers (OPENVM_METAL_CHECK tests this).
         return unsafe { CpuMerkleTree::from_raw_parts(rm_result, digest_layers, rows_per_query) };
     }
-    let row_hashes: Vec<H::Digest> = tracing::info_span!("row_hash").in_scope(|| {
-        use std::any::TypeId;
-        if TypeId::of::<F>() == TypeId::of::<BabyBear>()
-            && TypeId::of::<H::Digest>() == TypeId::of::<[BabyBear; 8]>()
-        {
-            let bb_vals: &[BabyBear] = unsafe {
-                std::slice::from_raw_parts(rm_vals.as_ptr().cast::<BabyBear>(), rm_vals.len())
-            };
-            let bb_digests = hash_rows_packed_babybear(bb_vals, width, codeword_height, num_leaves);
-            unsafe { reinterpret_vec(bb_digests) }
-        } else {
-            let zero_row = vec![F::ZERO; width];
-            hash_rows_with_padding(
-                num_leaves,
-                codeword_height,
-                |r| hasher.hash_slice(&rm_vals[r * width..(r + 1) * width]),
-                || hasher.hash_slice(&zero_row),
-            )
-        }
-    });
-
-    // Phase 5: Build Merkle digest layers.
-    let digest_layers = tracing::info_span!("digest_layers")
-        .in_scope(|| build_digest_layers::<F, H>(row_hashes, rows_per_query, hasher));
+    let digest_layers = cpu_digest_layers(hasher, rm_vals, width, codeword_height, rows_per_query);
 
     // No Phase 6: RowMajor DFT result is stored directly as the backing matrix.
     // This eliminates the O(n*m) transpose to col-major.
@@ -474,18 +501,47 @@ fn rs_codeword_cpu<F: TwoAdicField + Ord>(
     })
 }
 
-/// openvm-metal: the RS codeword and its Merkle tree on the GPU, for BabyBear Poseidon2 when
-/// Metal is on and the matrix is large enough. `None`: use the CPU code.
-fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
+/// The Merkle layers over a codeword the GPU made: the GPU's own when it hashed, else the CPU's
+/// (`hasher` hashes the rows, which are read in place).
+pub(crate) fn gpu_codeword_layers<F, H>(
+    hasher: &H,
+    layers: Option<DigestLayers<H::Digest>>,
+    rows: &[F],
+    width: usize,
+    codeword_height: usize,
+    rows_per_query: usize,
+) -> DigestLayers<H::Digest>
+where
+    F: TwoAdicField + Ord + 'static,
+    H: MerkleHasher<F = F>,
+{
+    layers.unwrap_or_else(|| {
+        DigestLayers::from_vecs(cpu_digest_layers(
+            hasher,
+            rows,
+            width,
+            codeword_height,
+            rows_per_query,
+        ))
+    })
+}
+
+/// openvm-metal: the RS codeword on the GPU, and its Merkle tree when the GPU has `hasher`'s hash
+/// (else the CPU hashes the GPU's codeword), when Metal is on and the matrix is large enough.
+/// `None`: use the CPU code.
+fn metal_rs_encode_and_merkle<F, H>(
+    hasher: &H,
     l_skip: usize,
     log_blowup: usize,
     eval_matrix: &StoredMatrix<F>,
     rows_per_query: usize,
-) -> Option<CpuMerkleTree<F, D>> {
+) -> Option<CpuMerkleTree<F, H::Digest>>
+where
+    F: TwoAdicField + Ord + 'static,
+    H: MerkleHasher<F = F>,
+{
     use std::any::TypeId;
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>()
-        || TypeId::of::<D>() != TypeId::of::<[BabyBear; 8]>()
-    {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
         return None;
     }
     let (height, width) = (eval_matrix.height(), eval_matrix.width());
@@ -496,7 +552,8 @@ fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
             eval_matrix.values.len(),
         )
     };
-    let (rows, layers) = openvm_stark_backend::prover::metal::rs_commit(
+    let out = openvm_stark_backend::prover::metal::rs_commit::<BabyBear, H::Digest>(
+        openvm_stark_backend::prover::metal::gpu_hasher(hasher),
         bb_evals,
         height,
         width,
@@ -504,7 +561,19 @@ fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
         log_blowup,
         rows_per_query,
     )?;
+    let codeword_height = height << log_blowup;
+    // SAFETY: F is BabyBear (checked above).
+    let rows = unsafe { out.rows.cast::<F>() };
+    let layers = gpu_codeword_layers(
+        hasher,
+        out.layers,
+        &rows,
+        width,
+        codeword_height,
+        rows_per_query,
+    );
     check_gpu_commit(
+        hasher,
         l_skip,
         log_blowup,
         eval_matrix,
@@ -515,36 +584,43 @@ fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
     Some(tree_from_gpu(rows, layers, width, rows_per_query))
 }
 
-/// openvm-metal: stacking, RS encoding and the Merkle tree on the GPU for BabyBear Poseidon2 when
-/// Metal is on and the matrix is large enough; the stacked matrix, the codeword and the layers
-/// stay in pooled buffers. `None`: use the CPU code (nothing was changed).
-pub(crate) fn metal_stack_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
+/// openvm-metal: stacking and RS encoding on the GPU, and the Merkle tree when the GPU has
+/// `hasher`'s hash (else the CPU hashes the GPU's codeword), when Metal is on and the matrix is
+/// large enough; the stacked matrix, the codeword and the layers stay in pooled buffers. `None`:
+/// use the CPU code (nothing was changed).
+pub(crate) fn metal_stack_and_merkle<F, H>(
+    hasher: &H,
     layout: &StackedLayout,
     traces: &[(&[F], usize)],
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<(StoredMatrix<F>, CpuMerkleTree<F, D>)> {
+) -> Option<(StoredMatrix<F>, CpuMerkleTree<F, H::Digest>)>
+where
+    F: TwoAdicField + Ord + 'static,
+    H: MerkleHasher<F = F>,
+{
     use std::any::TypeId;
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>()
-        || TypeId::of::<D>() != TypeId::of::<[BabyBear; 8]>()
-    {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
         return None;
     }
-    let out = openvm_stark_backend::prover::metal::stack_commit(
+    let out = openvm_stark_backend::prover::metal::stack_commit::<F, H::Digest>(
+        openvm_stark_backend::prover::metal::gpu_hasher(hasher),
         traces,
         layout,
         log_blowup,
         rows_per_query,
     )?;
-    // SAFETY: F is BabyBear (checked above).
-    let (matrix, codeword, layers) = unsafe {
-        (
-            out.matrix.cast::<F>(),
-            out.codeword.cast::<BabyBear>(),
-            out.layers.cast::<[BabyBear; 8]>(),
-        )
-    };
-    let matrix = StoredMatrix::new(matrix, layout.width());
+    let matrix = StoredMatrix::new(out.matrix, layout.width());
+    let codeword = out.codeword;
+    let codeword_height = layout.height() << log_blowup;
+    let layers = gpu_codeword_layers(
+        hasher,
+        out.layers,
+        &codeword,
+        layout.width(),
+        codeword_height,
+        rows_per_query,
+    );
     if openvm_stark_backend::prover::metal::check_enabled() {
         let _span = tracing::info_span!("stack_metal_check").entered();
         let cpu = stack_row_major(layout, traces);
@@ -553,6 +629,7 @@ pub(crate) fn metal_stack_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static
             "stack_metal_check: GPU stacked matrix differs"
         );
         check_gpu_commit(
+            hasher,
             layout.l_skip(),
             log_blowup,
             &cpu,
@@ -570,35 +647,38 @@ pub(crate) fn metal_stack_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static
 
 /// `OPENVM_METAL_CHECK=1`: the CPU's codeword and Merkle layers of `eval_matrix` must equal the
 /// GPU's. `F` is BabyBear.
-pub(crate) fn check_gpu_commit<F: TwoAdicField + Ord>(
+pub(crate) fn check_gpu_commit<F, H>(
+    hasher: &H,
     l_skip: usize,
     log_blowup: usize,
     eval_matrix: &StoredMatrix<F>,
-    rows: &[BabyBear],
-    layers: &DigestLayers<[BabyBear; 8]>,
+    rows: &[F],
+    layers: &DigestLayers<H::Digest>,
     rows_per_query: usize,
-) {
+) where
+    F: TwoAdicField + Ord + 'static,
+    H: MerkleHasher<F = F>,
+{
     if !openvm_stark_backend::prover::metal::check_enabled() {
         return;
     }
     let (height, width) = (eval_matrix.height(), eval_matrix.width());
     let _span = tracing::info_span!("rs_metal_check").entered();
     let cpu = rs_codeword_cpu(l_skip, log_blowup, eval_matrix);
-    // SAFETY: F is BabyBear (the caller's contract).
-    let cpu_vals: &[BabyBear] = unsafe {
-        std::slice::from_raw_parts(cpu.values.as_ptr().cast::<BabyBear>(), cpu.values.len())
-    };
     assert!(
-        cpu_vals == rows,
+        cpu.values[..] == *rows,
         "rs_metal_check: GPU codeword differs (width {width}, height {height})"
     );
     let codeword_height = height << log_blowup;
-    let cpu_layers = build_digest_layers_packed_babybear(
-        hash_rows_packed_babybear(cpu_vals, width, codeword_height, codeword_height),
+    let cpu_layers = DigestLayers::from_vecs(cpu_digest_layers(
+        hasher,
+        &cpu.values,
+        width,
+        codeword_height,
         rows_per_query,
-    );
+    ));
     assert!(
-        cpu_layers == layers.to_vecs(),
+        same_layers(&cpu_layers, layers),
         "rs_metal_check: GPU Merkle layers differ (width {width}, height {height})"
     );
     tracing::info!(width, height, "rs_metal_check: Metal matches CPU");
@@ -606,15 +686,13 @@ pub(crate) fn check_gpu_commit<F: TwoAdicField + Ord>(
 
 /// A tree over a codeword and layers the GPU made.
 ///
-/// `F` must be BabyBear and `D` `[BabyBear; 8]`.
+/// `F` must be BabyBear.
 pub(crate) fn tree_from_gpu<F, D>(
-    rows: PcsStore<BabyBear>,
-    layers: DigestLayers<[BabyBear; 8]>,
+    rows: PcsStore<F>,
+    layers: DigestLayers<D>,
     width: usize,
     rows_per_query: usize,
 ) -> CpuMerkleTree<F, D> {
-    // SAFETY: F is BabyBear and D is [BabyBear; 8] (the caller's contract).
-    let (rows, layers) = unsafe { (rows.cast::<F>(), layers.cast::<D>()) };
     // SAFETY: the GPU layers are the Merkle tree of `rows` (OPENVM_METAL_CHECK tests this), and
     // rows_per_query is forwarded from the validated SystemParams.
     unsafe { CpuMerkleTree::from_stores(StoredMatrix::new(rows, width), layers, rows_per_query) }

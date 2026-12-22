@@ -16,8 +16,8 @@ use p3_util::log2_strict_usize;
 use tracing::info_span;
 
 use super::{
-    fallback, injected_failure, ntt, store::PcsStore, FailPoint, Path, StackedCommit, MERKLE_GPU,
-    NTT_GPU,
+    fallback, injected_failure, ntt, store::PcsStore, Committed, FailPoint, GpuHasher, Path,
+    StackedCommit,
 };
 use crate::prover::stacked_pcs::StackedLayout;
 
@@ -106,22 +106,24 @@ fn place<'a>(
 }
 
 /// Stacks `traces` (row-major values and width, in `layout`'s order) and commits the stacked
-/// matrix: its RS codeword with blowup `2^log_blowup` and the Merkle tree of the codeword.
+/// matrix: its RS codeword with blowup `2^log_blowup` and, when `gpu` is a hash the GPU runs, the
+/// Merkle tree of the codeword.
 /// `None`: not for the GPU, or a Metal failure (counted); the caller stacks and commits on the
 /// CPU. The traces are only read.
-pub(super) fn stack_commit<F: Copy + Send + Sync + 'static>(
+pub(super) fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_>>,
     traces: &[(&[F], usize)],
     layout: &StackedLayout,
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<StackedCommit<F>> {
+) -> Option<StackedCommit<F, D>> {
     if TypeId::of::<F>() != TypeId::of::<BabyBear>() {
         return None;
     }
     let ctx = openvm_metal_common::context()?;
     let (height, width, l_skip) = (layout.height(), layout.width(), layout.l_skip());
     let (plan, mplan) =
-        ntt::commit_plans::<F>(ctx, height, width, l_skip, log_blowup, rows_per_query)?;
+        ntt::commit_plans(ctx, gpu, height, width, l_skip, log_blowup, rows_per_query)?;
     // SAFETY: F is BabyBear (checked above), a repr(transparent) u32.
     let words: Vec<(&[u32], usize)> = traces
         .iter()
@@ -133,10 +135,17 @@ pub(super) fn stack_commit<F: Copy + Send + Sync + 'static>(
         })
         .collect();
     let (placed, used) = place(&words, layout)?;
-    match gpu_stack_commit(ctx, &plan, &mplan, &placed, used, layout, rows_per_query) {
+    match gpu_stack_commit(
+        ctx,
+        &plan,
+        mplan.as_ref(),
+        &placed,
+        used,
+        layout,
+        rows_per_query,
+    ) {
         Ok(out) => {
-            NTT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            MERKLE_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ntt::count_commit(out.layers.is_some());
             Some(out)
         }
         Err(e) => {
@@ -146,15 +155,15 @@ pub(super) fn stack_commit<F: Copy + Send + Sync + 'static>(
     }
 }
 
-fn gpu_stack_commit<F: Copy>(
+fn gpu_stack_commit<F: Copy, D: Copy>(
     ctx: &'static MetalContext,
     plan: &ntt::NttPlan,
-    mplan: &super::merkle::MerklePlan,
+    mplan: Option<&super::merkle::MerklePlan>,
     placed: &[Placed<'_>],
     used: usize,
     layout: &StackedLayout,
     rows_per_query: usize,
-) -> Result<StackedCommit<F>, MetalError> {
+) -> Result<StackedCommit<F, D>, MetalError> {
     let (height, width, l_skip) = (layout.height(), layout.width(), layout.l_skip());
     let codeword_height = 1usize << plan.log_big;
     let _span = info_span!("rs_metal", width, height, codeword_height, stacked = true).entered();
@@ -260,9 +269,13 @@ fn gpu_stack_commit<F: Copy>(
     );
     drop(views);
     injected_failure(FailPoint::Stack)?;
+    bufs.check_tree()?;
     // SAFETY: the GPU work finished. The codeword holds codeword_height * width BabyBear values,
     // the matrix `total`; F is BabyBear (checked by the caller).
-    let (codeword, layers) = unsafe { bufs.finish::<F, F>(result, codeword_height * width) };
+    let Committed {
+        rows: codeword,
+        layers,
+    } = unsafe { bufs.finish::<F, D>(result, codeword_height * width) };
     let matrix = unsafe { PcsStore::from_pooled(matrix, total) };
     Ok(StackedCommit {
         matrix,

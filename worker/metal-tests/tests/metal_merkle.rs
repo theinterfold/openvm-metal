@@ -6,7 +6,7 @@ mod common;
 use common::{reference_layers, setup};
 use openvm_stark_backend::{
     p3_symmetric::Permutation,
-    prover::metal::{merkle_layers, poseidon2_permute},
+    prover::metal::{merkle_layers, poseidon2_permute, GpuHasher},
 };
 use openvm_stark_sdk::p3_baby_bear::{default_babybear_poseidon2_16, BabyBear};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -55,7 +55,14 @@ fn merkle_matches_reference() {
         let height = 1usize << log_h;
         let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
         let before = openvm_stark_backend::prover::metal::stats().merkle_gpu;
-        let gpu = merkle_layers(&vals, width, height, rpq).expect("Metal is on");
+        let gpu = merkle_layers::<BabyBear, common::Digest>(
+            GpuHasher::BabyBear,
+            &vals,
+            width,
+            height,
+            rpq,
+        )
+        .expect("Metal is on");
         assert_eq!(
             openvm_stark_backend::prover::metal::stats().merkle_gpu,
             before + 1

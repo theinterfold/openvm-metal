@@ -9,7 +9,7 @@ use openvm_stark_backend::{
     p3_field::{extension::BinomialExtensionField, BasedVectorSpace, PrimeCharacteristicRing},
     p3_maybe_rayon::prelude::*,
     prover::{
-        metal::{ef4_codeword, rs_commit, stats, whir_batched_mle, whir_w_accumulate},
+        metal::{ef4_codeword, rs_commit, stats, whir_batched_mle, whir_w_accumulate, GpuHasher},
         ColMajorMatrix, MatrixDimensions,
     },
 };
@@ -67,7 +67,15 @@ fn ntt_whir_bench() {
         let height = 1usize << log_h;
         let evals = base(height * width, log_h as u64);
         time(&format!("rs_commit 2^{log_h} x {width}"), || {
-            rs_commit(&evals, height, width, 4, 1, 16)
+            rs_commit::<BabyBear, [BabyBear; 8]>(
+                Some(GpuHasher::BabyBear),
+                &evals,
+                height,
+                width,
+                4,
+                1,
+                16,
+            )
         });
     }
 
@@ -78,7 +86,7 @@ fn ntt_whir_bench() {
             .map(|c| EF::from_basis_coefficients_slice(c).unwrap())
             .collect();
         time(&format!("ef4_codeword 2^{log_n} -> 2^{log_rows}"), || {
-            ef4_codeword::<BabyBear, EF>(&coeffs, log_rows, 16)
+            ef4_codeword::<EF, [BabyBear; 8]>(Some(GpuHasher::BabyBear), &coeffs, log_rows, 16)
         });
     }
 

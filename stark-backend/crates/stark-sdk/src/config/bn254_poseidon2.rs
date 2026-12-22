@@ -9,7 +9,7 @@ mod width2;
 mod width2_constants;
 mod width3;
 
-pub use common::Poseidon2Bn254Constants;
+pub use common::{bn254_poseidon2_params, Poseidon2Bn254Constants};
 pub use width2::{
     default_bn254_poseidon2_width2, default_bn254_poseidon2_width2_constants, Poseidon2Bn254Width2,
     Poseidon2Bn254Width2Constants,

@@ -2,7 +2,7 @@ use num_bigint::BigUint;
 use p3_field::{PrimeField, PrimeField32};
 use p3_symmetric::CryptographicPermutation;
 
-use super::{duplex_sponge::DuplexSponge, FiatShamirTranscript};
+use super::{duplex_sponge::DuplexSponge, Bn254PowInput, FiatShamirTranscript};
 use crate::{
     multi_field_packing::{checked_num_packed_f_elms, pack_f_to_sf},
     StarkProtocolConfig,
@@ -197,6 +197,44 @@ where
 
     fn observe_commit(&mut self, digest: SC::Digest) {
         self.absorb_slice(digest.as_ref());
+    }
+
+    fn pow_bn254_input(&self) -> Option<Bn254PowInput> {
+        // The kernels are written for BabyBear values (31 bits, 8 to an element) in the BN254
+        // scalar field and the width-3, rate-2 sponge.
+        const BABY_BEAR_ORDER: u32 = 0x7800_0001;
+        let bn254_order = BigUint::parse_bytes(
+            b"30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
+            16,
+        )?;
+        if WIDTH != 3
+            || RATE != 2
+            || self.num_obs_per_elem != 8
+            || F::ORDER_U32 != BABY_BEAR_ORDER
+            || SF::order() != bn254_order
+        {
+            return None;
+        }
+        let limbs = |x: &SF| -> [u32; 8] {
+            let mut limbs = [0u32; 8];
+            for (limb, digit) in limbs
+                .iter_mut()
+                .zip(x.as_canonical_biguint().to_u32_digits())
+            {
+                *limb = digit;
+            }
+            limbs
+        };
+        let state = self.sponge.state();
+        Some(Bn254PowInput {
+            state: std::array::from_fn(|i| limbs(&state[i])),
+            slot: self.sponge.absorb_idx(),
+            pending: self
+                .observe_buf
+                .iter()
+                .map(|v| v.as_canonical_u32())
+                .collect(),
+        })
     }
 }
 

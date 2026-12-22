@@ -11,7 +11,7 @@ use openvm_stark_backend::{
         },
         metal::{
             merkle_layers, rs_commit, stats, test_hooks::set_fail_point, whir_batched_mle,
-            whir_w_accumulate, FailPoint,
+            whir_w_accumulate, FailPoint, GpuHasher,
         },
         ColMajorMatrix, TraceCommitter,
     },
@@ -80,27 +80,43 @@ fn metal_failures_fall_back_to_the_cpu() {
     // tree runs on the GPU again.
     let (width, height) = (8, 1 << 10);
     let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
-    let good = merkle_layers(&vals, width, height, 4).expect("Metal is on");
+    let layers =
+        || merkle_layers::<BabyBear, [BabyBear; 8]>(GpuHasher::BabyBear, &vals, width, height, 4);
+    let good = layers().expect("Metal is on");
     set_fail_point(FailPoint::Merkle);
     let before = stats();
-    assert!(merkle_layers(&vals, width, height, 4).is_none());
+    assert!(layers().is_none());
     set_fail_point(FailPoint::None);
     assert_eq!(stats().merkle_fallback - before.merkle_fallback, 1);
-    assert_eq!(merkle_layers(&vals, width, height, 4), Some(good));
+    assert_eq!(layers(), Some(good));
 
     // RS encoding, WHIR MLE conversion and `w_evals`: each failed step returns None (the caller
     // then runs the CPU code), counts one fallback, leaves its output alone, and the next call
     // runs on the GPU again.
     let (height, width) = (1 << 9, 3);
     let evals: Vec<BabyBear> = (0..height * width).map(|_| rng.random()).collect();
-    let good = rs_commit(&evals, height, width, 4, 1, 4).expect("Metal is on");
+    let commit = || {
+        rs_commit::<BabyBear, [BabyBear; 8]>(
+            Some(GpuHasher::BabyBear),
+            &evals,
+            height,
+            width,
+            4,
+            1,
+            4,
+        )
+    };
+    let good = commit().expect("Metal is on");
     set_fail_point(FailPoint::Ntt);
     let before = stats();
-    assert!(rs_commit(&evals, height, width, 4, 1, 4).is_none());
+    assert!(commit().is_none());
     set_fail_point(FailPoint::None);
     assert_eq!(stats().ntt_fallback - before.ntt_fallback, 1);
-    let again = rs_commit(&evals, height, width, 4, 1, 4).expect("Metal is on");
-    assert!(again.0[..] == good.0[..] && again.1.to_vecs() == good.1.to_vecs());
+    let again = commit().expect("Metal is on");
+    assert!(
+        again.rows[..] == good.rows[..]
+            && again.layers.unwrap().to_vecs() == good.layers.unwrap().to_vecs()
+    );
 
     let mat = ColMajorMatrix::new(evals, width);
     let mats = [(&mat.values[..], width)];

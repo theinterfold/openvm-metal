@@ -505,11 +505,19 @@ fn prove(config: &Config, input_path: &Path) -> Result<EvmProof> {
         Some(root_key.trace_heights),
     );
     let engine = root_prover.create_engine();
+    // A retry is another internal-recursive proof (the root's own proof is made once, after a
+    // trace generation that fits), so the count says how much of the stage is not the root proof.
+    let mut retries = 0usize;
     let root_proof =
         root_prover.prove(stark_proof, &engine, MAX_ROOT_TRACEGEN_RETRIES, |proof| {
+            retries += 1;
+            eprintln!(
+                "OpenVM: the root trace generation did not fit; proving internal layer {retries} \
+                 before trying again"
+            );
             aggregation.wrap_proof(proof, &mut metadata)
         })?;
-    stage.end("");
+    stage.end(format_args!("{retries} trace generation retries"));
 
     eprintln!("OpenVM: generating the EVM proof");
     let stage = stages::Stage::begin("halo2 load wait");

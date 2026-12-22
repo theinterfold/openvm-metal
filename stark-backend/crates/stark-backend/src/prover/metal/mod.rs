@@ -30,9 +30,43 @@ pub const TEST_HOOKS: bool = cfg!(feature = "metal-test-hooks");
 
 pub use store::{DigestLayers, PcsStore};
 
-/// A codeword (row-major values) and its Merkle digest layers, from the query-stride layer up,
-/// as the CPU backend's tree holds them. Both stay in pooled Metal buffers when the GPU made them.
-pub type Committed<F, V> = (PcsStore<V>, DigestLayers<[F; 8]>);
+use crate::hasher::{Bn254Poseidon2Params, MerkleHasher};
+
+/// The hash the GPU builds Merkle trees with; it must be the CPU hasher's, bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub enum GpuHasher<'a> {
+    /// Rows are hashed by the default BabyBear Poseidon2 (width 16) sponge `PaddingFreeSponge<16,
+    /// 8, 8>` and nodes by `TruncatedPermutation<2, 8, 16>`; digests are `[BabyBear; 8]`.
+    BabyBear,
+    /// Rows are hashed by `MultiFieldHasher`: BabyBear values packed 8 to a BN254 element at 31
+    /// bits each, absorbed two elements (16 values) at a time by the width-3 permutation; nodes by
+    /// the width-2 `TruncatedPermutation`. Digests are `[Bn254; 1]`.
+    Bn254(&'a Bn254Poseidon2Params),
+}
+
+/// The GPU hash that equals `hasher`, if there is one. BabyBear values with `[BabyBear; 8]`
+/// digests use the default BabyBear Poseidon2; a hasher that declares BN254 Poseidon2 constants
+/// ([`MerkleHasher::bn254_poseidon2`]) uses those unless `OPENVM_METAL_BN254_HASH=0`. `None`: the
+/// CPU hashes (the RS encodings and WHIR codewords can still run on the GPU).
+pub fn gpu_hasher<H: MerkleHasher>(hasher: &H) -> Option<GpuHasher<'_>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        merkle::gpu_hasher(hasher)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = hasher;
+        None
+    }
+}
+
+/// A codeword (row-major values) that the GPU made, and its Merkle digest layers from the
+/// query-stride layer up, as the CPU backend's tree holds them, when the GPU hashed it (else the
+/// caller hashes the codeword). Both stay in pooled Metal buffers.
+pub struct Committed<V, D> {
+    pub rows: PcsStore<V>,
+    pub layers: Option<DigestLayers<D>>,
+}
 
 /// How often each GPU path ran, and how often a Metal failure sent it back to the CPU code.
 /// Inputs that are simply not for the GPU (too small, other fields) count as neither.
@@ -219,6 +253,8 @@ pub enum FailPoint {
     WhirState = 14,
     /// The proof-of-work search on the GPU.
     Grind = 15,
+    /// The GPU hashing of a BN254 Merkle tree, after the GPU wrote it.
+    Bn254Hash = 16,
     /// The GPU round 0 (after the GPU wrote; the CPU then computes the polynomials).
     ZerocheckRound0 = 44,
 }
@@ -358,35 +394,38 @@ where
     }
 }
 
-/// Whether large Merkle trees over `F` values with `Digest` digests are built on the GPU in this
-/// process. The memory model uses it.
-pub fn merkle_on_gpu<F: 'static, Digest: 'static>() -> bool {
+/// Whether large Merkle trees of `hasher` are built on the GPU in this process. The memory model
+/// uses it.
+pub fn merkle_on_gpu<H: MerkleHasher>(hasher: &H) -> bool {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        merkle::available::<F, Digest>()
+        merkle::available(hasher)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
+        let _ = hasher;
         false
     }
 }
 
-/// Poseidon2 Merkle layers over `height` rows of `width` BabyBear values (row-major `vals`), as
-/// the CPU backend's `build_digest_layers` returns them: the layer after the `rows_per_query`
-/// strided compressions first, the root layer last. `None`: run the CPU code.
-pub fn merkle_layers<F: Copy + Send + Sync + 'static>(
+/// Merkle layers over `height` rows of `width` BabyBear values (row-major `vals`), as the CPU
+/// backend's `build_digest_layers` returns them for the hasher `gpu` names (`D` is its digest
+/// type, see [`GpuHasher`]): the layer after the `rows_per_query` strided compressions first, the
+/// root layer last. `None`: run the CPU code.
+pub fn merkle_layers<F: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: GpuHasher<'_>,
     vals: &[F],
     width: usize,
     height: usize,
     rows_per_query: usize,
-) -> Option<Vec<Vec<[F; 8]>>> {
+) -> Option<Vec<Vec<D>>> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        merkle::merkle_layers(vals, width, height, rows_per_query)
+        merkle::merkle_layers(gpu, vals, width, height, rows_per_query)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
-        let _ = (vals, width, height, rows_per_query);
+        let _ = (gpu, vals, width, height, rows_per_query);
         None
     }
 }
@@ -404,83 +443,106 @@ pub fn ntt_on_gpu<F: 'static, EF: 'static>() -> bool {
     }
 }
 
-/// The trace commit's RS encoding and Merkle tree on the GPU: `evals` is the column-major
-/// `height x width` stacked matrix of PLE evaluations (the input of
+/// The trace commit's RS encoding on the GPU, and the Merkle tree of the codeword when `gpu` is
+/// a hash the GPU runs (`D` is its digest type, see [`GpuHasher`]; with `None` the caller hashes):
+/// `evals` is the column-major `height x width` stacked matrix of PLE evaluations (the input of
 /// `stacked_pcs::rs_code_matrix`). Returns the row-major codeword of height
 /// `height << log_blowup` and the Merkle layers as [`merkle_layers`] returns them.
 /// `None`: run the CPU code. `evals` is only read.
-pub fn rs_commit<F: Copy + Send + Sync + 'static>(
+pub fn rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_>>,
     evals: &[F],
     height: usize,
     width: usize,
     l_skip: usize,
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<Committed<F, F>> {
+) -> Option<Committed<F, D>> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        ntt::rs_commit(evals, height, width, l_skip, log_blowup, rows_per_query)
+        ntt::rs_commit(
+            gpu,
+            evals,
+            height,
+            width,
+            l_skip,
+            log_blowup,
+            rows_per_query,
+        )
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
-        let _ = (evals, height, width, l_skip, log_blowup, rows_per_query);
+        let _ = (
+            gpu,
+            evals,
+            height,
+            width,
+            l_skip,
+            log_blowup,
+            rows_per_query,
+        );
         None
     }
 }
 
 /// A trace commit made on the GPU: see [`stack_commit`].
-pub struct StackedCommit<F> {
+pub struct StackedCommit<F, D> {
     /// The column-major stacked matrix, in a pooled buffer.
     pub matrix: PcsStore<F>,
     /// The row-major RS codeword of the stacked matrix.
     pub codeword: PcsStore<F>,
-    /// The Merkle digest layers from the query-stride layer to the root.
-    pub layers: DigestLayers<[F; 8]>,
+    /// The Merkle digest layers from the query-stride layer to the root, if the GPU built them.
+    pub layers: Option<DigestLayers<D>>,
 }
 
 /// The trace commit on the GPU: stacks `traces` (row-major values and width, in the order the
 /// layout was made from) into the column-major stacked matrix `stacked_pcs::stacked_matrix` would
-/// make, RS-encodes it with blowup `2^log_blowup` and builds the Merkle tree of the codeword. The
-/// results stay in pooled buffers. `None`: run the CPU code. The traces are only read.
-pub fn stack_commit<F: Copy + Send + Sync + 'static>(
+/// make, RS-encodes it with blowup `2^log_blowup` and builds the Merkle tree of the codeword when
+/// `gpu` is a hash the GPU runs (see [`rs_commit`]). The results stay in pooled buffers. `None`:
+/// run the CPU code. The traces are only read.
+pub fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_>>,
     traces: &[(&[F], usize)],
     layout: &crate::prover::stacked_pcs::StackedLayout,
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<StackedCommit<F>> {
+) -> Option<StackedCommit<F, D>> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        stack::stack_commit(traces, layout, log_blowup, rows_per_query)
+        stack::stack_commit(gpu, traces, layout, log_blowup, rows_per_query)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
-        let _ = (traces, layout, log_blowup, rows_per_query);
+        let _ = (gpu, traces, layout, log_blowup, rows_per_query);
         None
     }
 }
 
 /// WHIR's `g` codeword on the GPU: the natural-order DFT of `coeffs` zero-padded to
 /// `2^log_rows` values, over `two_adic_generator(log_rows)`, and its Merkle tree with one
-/// extension value (4 base values) per row. `None`: run the CPU code.
-pub fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 'static>(
+/// extension value (4 base values) per row when `gpu` is a hash the GPU runs (see [`rs_commit`]).
+/// `None`: run the CPU code.
+pub fn ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
+    gpu: Option<GpuHasher<'_>>,
     coeffs: &[EF],
     log_rows: usize,
     rows_per_query: usize,
-) -> Option<Committed<F, EF>> {
+) -> Option<Committed<EF, D>> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
-        ntt::ef4_codeword(coeffs, log_rows, rows_per_query)
+        ntt::ef4_codeword(gpu, coeffs, log_rows, rows_per_query)
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
-        let _ = (coeffs, log_rows, rows_per_query);
+        let _ = (gpu, coeffs, log_rows, rows_per_query);
         None
     }
 }
 
 /// WHIR's batched MLE on the GPU: `sum_j mu_powers[j] * mle_j`, where `mle_j` is
 /// `Mle::coeffs_to_evals_inplace(eval_to_coeff_rs_message(l_skip, column_j))` and the columns run
-/// over `mats` in order; each matrix is column-major values and its width. `None`: run the CPU code. The matrices are only read.
+/// over `mats` in order; each matrix is column-major values and its width. `None`: run the CPU
+/// code. The matrices are only read.
 pub fn whir_batched_mle<F, EF>(
     mats: &[(&[F], usize)],
     mu_powers: &[EF],
@@ -699,6 +761,24 @@ fn counted<T>(result: Result<Option<T>, openvm_metal_common::MetalError>, what: 
     }
 }
 
+/// Test hook: permutes each state (`width` BN254 elements of 8 Montgomery limbs each, width 3 or
+/// 2) with the GPU BN254 Poseidon2 of `params`. `None` when Metal is off.
+pub fn bn254_poseidon2_permute(
+    params: &Bn254Poseidon2Params,
+    width: usize,
+    states: &mut [u32],
+) -> Option<()> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        merkle::bn254_permute(params, width, states)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (params, width, states);
+        None
+    }
+}
+
 /// Test hook: permutes each state with the GPU Poseidon2. `None` when Metal is off.
 pub fn poseidon2_permute<F: Copy + Send + Sync + 'static>(states: &mut [[F; 16]]) -> Option<()> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -827,12 +907,13 @@ where
 /// Searches the smallest proof-of-work witness for a BabyBear Poseidon2 duplex sponge on the GPU.
 ///
 /// `state` is the sponge state the next permutation starts from, with the witness going into
-/// `state[slot]` (`slot < 8`, the number of values observed since the last permutation): the witness
-/// is accepted when word 7 of the permuted state has `bits` zero low bits in canonical form. The
-/// result is the smallest canonical witness with that property. `None` when Metal is off, `F` is
-/// not BabyBear, `bits` is below the size where the GPU is faster than the CPU, or the GPU failed
-/// (then counted as a fallback); the caller then grinds on the CPU. The caller must check the
-/// witness through its transcript: the GPU search assumes Plonky3's default width-16 permutation.
+/// `state[slot]` (`slot < 8`, the number of values observed since the last permutation): the
+/// witness is accepted when word 7 of the permuted state has `bits` zero low bits in canonical
+/// form. The result is the smallest canonical witness with that property. `None` when Metal is off,
+/// `F` is not BabyBear, `bits` is below the size where the GPU is faster than the CPU, or the GPU
+/// failed (then counted as a fallback); the caller then grinds on the CPU. The caller must check
+/// the witness through its transcript: the GPU search assumes Plonky3's default width-16
+/// permutation.
 pub fn grind_babybear<F: Copy + 'static>(state: &[F; 16], slot: usize, bits: usize) -> Option<F> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
@@ -842,6 +923,40 @@ pub fn grind_babybear<F: Copy + 'static>(state: &[F; 16], slot: usize, bits: usi
     {
         let _ = (state, slot, bits);
         None
+    }
+}
+
+/// Searches the smallest proof-of-work witness of a BN254 Poseidon2 duplex transcript (see
+/// [`crate::transcript::Bn254PowInput`]) on the GPU: the witness is accepted when the sample after
+/// observing it has `bits` zero low bits. The result is the smallest canonical witness with that
+/// property. `None` when Metal is off, the constants were not registered
+/// ([`register_bn254_transcript_perm`]), `bits` is below the size where the GPU is faster than the
+/// CPU, or the GPU failed (then counted as a fallback); the caller then grinds on the CPU and
+/// must check the witness through its transcript.
+pub fn grind_bn254(input: &crate::transcript::Bn254PowInput, bits: usize) -> Option<u32> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        grind::search_bn254(input, bits)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (input, bits);
+        None
+    }
+}
+
+/// Declares the round constants of the width-3 BN254 Poseidon2 permutation behind the BN254
+/// Fiat-Shamir transcripts, for [`grind_bn254`]. Call it once per process before proving, with the
+/// constants of the permutation the transcripts are built on; a witness found with other
+/// constants is rejected by the transcript's own check and then searched on the CPU.
+pub fn register_bn254_transcript_perm(width3: &crate::hasher::Bn254Poseidon2Rounds) {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        grind::register_bn254_transcript(width3);
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = width3;
     }
 }
 

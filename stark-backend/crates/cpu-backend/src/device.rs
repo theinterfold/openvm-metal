@@ -88,7 +88,8 @@ where
             .collect();
         let rows_per_query = 1 << params.k_whir();
         // openvm-metal: stacking, encoding and tree on the GPU when available.
-        let (q_trace, tree) = match metal_stack_and_merkle::<SC::F, SC::Digest>(
+        let (q_trace, tree) = match metal_stack_and_merkle(
+            self.config().hasher(),
             &layout,
             &row_major,
             params.log_blowup,

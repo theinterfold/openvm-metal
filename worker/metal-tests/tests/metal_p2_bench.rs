@@ -1,10 +1,11 @@
 //! openvm-metal: GPU Poseidon2 throughput (bench; run with --ignored --nocapture). The GPU time of
-//! every command buffer is the `metal_run` debug event, so run with `RUST_LOG=openvm_metal_common=debug`.
+//! every command buffer is the `metal_run` debug event, so run with
+//! `RUST_LOG=openvm_metal_common=debug`.
 #![cfg(target_os = "macos")]
 
 use std::time::Instant;
 
-use openvm_stark_backend::prover::metal::{merkle_layers, poseidon2_permute};
+use openvm_stark_backend::prover::metal::{merkle_layers, poseidon2_permute, GpuHasher};
 use openvm_stark_sdk::p3_baby_bear::BabyBear;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -46,7 +47,14 @@ fn poseidon2_bench() {
         let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
         for _ in 0..runs {
             let t = Instant::now();
-            let layers = merkle_layers(&vals, width, height, 1).expect("Metal is on");
+            let layers = merkle_layers::<BabyBear, [BabyBear; 8]>(
+                GpuHasher::BabyBear,
+                &vals,
+                width,
+                height,
+                1,
+            )
+            .expect("Metal is on");
             println!(
                 "merkle 2^21 x {width}: wall {:.1} ms ({} layers)",
                 t.elapsed().as_secs_f64() * 1e3,

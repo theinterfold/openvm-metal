@@ -11,7 +11,7 @@ use openvm_stark_backend::{
     },
     p3_maybe_rayon::prelude::*,
     prover::{
-        metal::{ef4_codeword, rs_commit, stats},
+        metal::{ef4_codeword, rs_commit, stats, DigestLayers, GpuHasher, PcsStore},
         stacked_pcs::rs_code_matrix,
         ColMajorMatrix,
     },
@@ -20,6 +20,27 @@ use openvm_stark_sdk::p3_baby_bear::BabyBear;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 type EF = BinomialExtensionField<BabyBear, 4>;
+
+/// `rs_commit` with the BabyBear hash.
+fn commit(
+    evals: &[BabyBear],
+    height: usize,
+    width: usize,
+    l_skip: usize,
+    log_blowup: usize,
+    rpq: usize,
+) -> Option<(PcsStore<BabyBear>, DigestLayers<common::Digest>)> {
+    rs_commit::<BabyBear, common::Digest>(
+        Some(GpuHasher::BabyBear),
+        evals,
+        height,
+        width,
+        l_skip,
+        log_blowup,
+        rpq,
+    )
+    .map(|c| (c.rows, c.layers.expect("the GPU built the tree")))
+}
 
 /// Runs `f` and asserts it made one GPU NTT with its tree, and no Metal fallback.
 fn on_gpu<T>(what: &str, f: impl FnOnce() -> Option<T>) -> T {
@@ -68,7 +89,7 @@ fn rs_commit_matches_reference() {
         let height = 1usize << log_h;
         let evals = values(&mut rng, height * width);
         let (rows, layers) = on_gpu(&what, || {
-            rs_commit(&evals, height, width, l_skip, log_blowup, rpq)
+            commit(&evals, height, width, l_skip, log_blowup, rpq)
         });
 
         // The reference encodes column by column (column-major); the GPU returns rows.
@@ -105,7 +126,7 @@ fn rs_commit_edge_columns() {
             })
             .collect();
         let (rows, layers) = on_gpu(&what, || {
-            rs_commit(&evals, height, width, l_skip, log_blowup, 4)
+            commit(&evals, height, width, l_skip, log_blowup, 4)
         });
         let cpu = rs_code_matrix(l_skip, log_blowup, &ColMajorMatrix::new(evals, width)).unwrap();
         let codeword_height = height << log_blowup;
@@ -140,7 +161,8 @@ fn ef4_codeword_matches_naive_dft() {
             .map(|_| EF::from_basis_coefficients_fn(|_| rng.random::<BabyBear>()))
             .collect();
         let (vals, layers) = on_gpu(&what, || {
-            ef4_codeword::<BabyBear, EF>(&coeffs, log_rows, rpq)
+            ef4_codeword::<EF, common::Digest>(Some(GpuHasher::BabyBear), &coeffs, log_rows, rpq)
+                .map(|c| (c.rows, c.layers.expect("the GPU built the tree")))
         });
 
         // Plain evaluation of the polynomial at every power of the extension's generator.
@@ -170,7 +192,7 @@ fn rs_commit_refuses_huge_blowups() {
     let before = stats();
     for log_blowup in [20, 28, 64, 1 << 32, usize::MAX] {
         assert!(
-            rs_commit(&evals, height, width, 4, log_blowup, 1).is_none(),
+            commit(&evals, height, width, 4, log_blowup, 1).is_none(),
             "log_blowup {log_blowup}"
         );
     }

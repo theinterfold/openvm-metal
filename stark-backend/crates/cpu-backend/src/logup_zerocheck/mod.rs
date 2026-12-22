@@ -2104,7 +2104,7 @@ where
     prover.prev_s_eval = s_0_poly.eval_at_point(r_0);
     debug!("s_0(r_0) = {}", prover.prev_s_eval);
 
-    prover.fold_ple_evals(ctx, r_0);
+    info_span!("zerocheck_fold_ple").in_scope(|| prover.fold_ple_evals(ctx, r_0));
 
     // MLE rounds
     let _mle_rounds_span =

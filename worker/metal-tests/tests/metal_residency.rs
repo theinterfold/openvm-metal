@@ -67,3 +67,14 @@ fn residency_bench() {
     report("6 plain new buffers", tree(&plain, &plain_tree));
     report("7 plain again", tree(&plain, &plain_tree));
 }
+
+/// A panic while recording reaches the caller with its message; Metal would otherwise abort.
+#[test]
+fn a_panic_while_recording_unwinds() {
+    let ctx = openvm_metal_common::context().unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ctx.run(|_| panic!("recording failed"));
+    }))
+    .unwrap_err();
+    assert_eq!(*panic.downcast_ref::<&str>().unwrap(), "recording failed");
+}

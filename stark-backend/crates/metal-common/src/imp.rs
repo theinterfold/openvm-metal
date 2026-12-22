@@ -9,13 +9,15 @@ use std::{
 
 use objc2::{
     rc::{autoreleasepool, Retained},
-    runtime::ProtocolObject,
+    runtime::{NSObjectProtocol, ProtocolObject},
+    sel,
 };
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLibrary as _, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSize,
+    MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary as _, MTLPurgeableState, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLSize,
 };
 
 const SHADERS: &[&str] = &[
@@ -110,12 +112,37 @@ impl Drop for RawBuffer {
 /// Buffers kept between proofs. A new buffer costs a page fault per 16 KiB page on first use
 /// (about 0.3 s per GiB), so each segment proof reuses the buffers of the one before.
 struct Pool {
+    /// Keeps every pool buffer mapped for the GPU, idle ones included. Without it Metal maps the
+    /// pages of each command buffer's buffers before it runs and lets go of them afterwards, which
+    /// takes longer than most of the kernels. `None` before macOS 15.
+    residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     free: Vec<RawBuffer>,
     free_bytes: usize,
     /// Free buffers above this many bytes are released.
     limit: usize,
     /// Buffers handed out now, by start address, so `buffer_view` can find them.
     live: Vec<(usize, RawBuffer)>,
+}
+
+impl Pool {
+    /// Adds a new buffer to the residency set.
+    fn track(&self, raw: &RawBuffer) {
+        if let Some(set) = &self.residency {
+            let allocation: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**raw);
+            set.addAllocation(allocation);
+            set.commit();
+            set.requestResidency();
+        }
+    }
+
+    /// Takes a buffer that is about to be released out of the residency set.
+    fn untrack(&self, raw: &RawBuffer) {
+        if let Some(set) = &self.residency {
+            let allocation: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**raw);
+            set.removeAllocation(allocation);
+            set.commit();
+        }
+    }
 }
 
 // Metal devices, queues, libraries and pipeline states are thread-safe. Command buffers and
@@ -158,6 +185,25 @@ impl MetalContext {
     fn new_in_pool() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let queue = device.newCommandQueue().ok_or("no command queue")?;
+        let residency = if device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:))
+            && std::env::var("OPENVM_METAL_RESIDENT").map_or(true, |v| v != "0")
+        {
+            match device.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()) {
+                Ok(set) => {
+                    queue.addResidencySet(&set);
+                    Some(set)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "openvm-metal: no residency set, buffers are mapped per use: {}",
+                        e.localizedDescription()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let source = NSString::from_str(&SHADERS.join("\n"));
         let library = device
             .newLibraryWithSource_options_error(&source, None)
@@ -196,6 +242,7 @@ impl MetalContext {
             max_buffer_len,
             max_tg_memory,
             pool: Mutex::new(Pool {
+                residency,
                 free: Vec::new(),
                 free_bytes: 0,
                 limit: pool_limit,
@@ -281,7 +328,9 @@ impl MetalContext {
                 pool.free_bytes -= raw.length();
                 // If the system purged it meanwhile, its pages come back zeroed; callers expect
                 // unspecified contents anyway.
-                raw.setPurgeableState(MTLPurgeableState::NonVolatile);
+                if pool.residency.is_none() {
+                    raw.setPurgeableState(MTLPurgeableState::NonVolatile);
+                }
                 raw
             }
             None => {
@@ -291,10 +340,12 @@ impl MetalContext {
                     .ok_or_else(|| MetalError(format!("a {bytes}-byte buffer is too large")))?;
                 let raw = self.buffer(alloc)?.raw;
                 pool = self.pool.lock().unwrap();
+                pool.track(&raw);
                 raw
             }
         };
-        pool.live.push((raw.contents().as_ptr() as usize, raw.clone()));
+        pool.live
+            .push((raw.contents().as_ptr() as usize, raw.clone()));
         Ok(PooledBuffer {
             buf: MetalBuffer { raw, len: bytes },
             ctx: self,
@@ -310,8 +361,11 @@ impl MetalContext {
         let addr = raw.contents().as_ptr() as usize;
         pool.live.retain(|(a, _)| *a != addr);
         // Idle pool buffers hold no data anyone needs. Volatile lets the system drop their
-        // pages under memory pressure instead of writing them to swap.
-        raw.setPurgeableState(MTLPurgeableState::Volatile);
+        // pages under memory pressure instead of writing them to swap. Resident buffers stay
+        // mapped instead; `limit` bounds them.
+        if pool.residency.is_none() {
+            raw.setPurgeableState(MTLPurgeableState::Volatile);
+        }
         pool.free_bytes += raw.length();
         pool.free.push(raw);
         // Over the limit: release the smallest buffers first; large ones are the costly ones.
@@ -321,6 +375,7 @@ impl MetalContext {
                 .unwrap();
             let raw = pool.free.swap_remove(i);
             pool.free_bytes -= raw.length();
+            pool.untrack(&raw);
         }
     }
 
@@ -360,12 +415,13 @@ impl MetalContext {
             // SAFETY: `ptr` is non-null, page-aligned and valid for `bytes` bytes for 'a, which
             // the returned view borrows.
             if let Some(raw) = unsafe {
-                self.device.newBufferWithBytesNoCopy_length_options_deallocator(
-                    NonNull::new_unchecked(ptr),
-                    bytes,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
+                self.device
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        NonNull::new_unchecked(ptr),
+                        bytes,
+                        MTLResourceOptions::StorageModeShared,
+                        None,
+                    )
             } {
                 return Ok(HostView::new(ViewInner::Shared(MetalBuffer {
                     raw: RawBuffer::new(raw),
@@ -410,8 +466,13 @@ impl MetalContext {
             encoder: &encoder,
             _buffers: PhantomData,
         };
-        f(&mut batch);
+        // Metal aborts the process when an encoder is dropped before it ends, which would hide the
+        // message of a panic in `f`.
+        let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut batch)));
         encoder.endEncoding();
+        if let Err(panic) = recorded {
+            std::panic::resume_unwind(panic);
+        }
         let start = std::time::Instant::now();
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
@@ -464,7 +525,10 @@ impl<'b> Batch<'_, 'b> {
                             .setBuffer_offset_atIndex(Some(&*buf.raw), *offset, index)
                     }
                     Arg::Bytes(bytes) => {
-                        assert!(bytes.len() <= 4096, "openvm-metal: constant data over 4 KiB");
+                        assert!(
+                            bytes.len() <= 4096,
+                            "openvm-metal: constant data over 4 KiB"
+                        );
                         self.encoder.setBytes_length_atIndex(
                             NonNull::new_unchecked(bytes.as_ptr() as *mut c_void),
                             bytes.len(),
@@ -601,14 +665,20 @@ impl MetalBuffer {
     /// No GPU work may write the buffer while the slice lives, and `T` must accept any bytes the
     /// buffer holds.
     pub unsafe fn as_slice<T>(&self) -> &[T] {
-        std::slice::from_raw_parts(self.contents() as *const T, self.len / std::mem::size_of::<T>())
+        std::slice::from_raw_parts(
+            self.contents() as *const T,
+            self.len / std::mem::size_of::<T>(),
+        )
     }
 
     /// # Safety
     /// As [`Self::as_slice`], and no other view of the buffer may be used meanwhile.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice<T>(&self) -> &mut [T] {
-        std::slice::from_raw_parts_mut(self.contents() as *mut T, self.len / std::mem::size_of::<T>())
+        std::slice::from_raw_parts_mut(
+            self.contents() as *mut T,
+            self.len / std::mem::size_of::<T>(),
+        )
     }
 }
 
@@ -662,7 +732,9 @@ pub unsafe fn parallel_copy(src: *const u8, dst: *mut u8, bytes: usize) {
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         return;
     }
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(16);
+    let threads = std::thread::available_parallelism()
+        .map_or(8, |n| n.get())
+        .min(16);
     let per = bytes.div_ceil(threads).next_multiple_of(PAGE);
     let (src, dst) = (src as usize, dst as usize);
     let copy = move |start: usize, len: usize| {

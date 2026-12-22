@@ -33,6 +33,11 @@ use openvm_stark_backend::{
 };
 use openvm_verify_stark_host::VmStarkProof;
 
+// The scheduler drives the CPU prover (with Metal when OPENVM_METAL=1); a CUDA build would need the
+// SDK's GPU builder and aggregation engine. Use the Interfold worker for CUDA.
+#[cfg(feature = "cuda")]
+compile_error!("worker/parallel-prover supports the CPU/Metal backend only");
+
 type Engine = DefaultStarkEngine;
 type Ctx = ProvingContext<<Engine as StarkEngine>::PB>;
 /// The engine `AggProver` uses on a CPU build (sdk/src/prover/agg.rs).
@@ -64,8 +69,10 @@ pub fn prove_app_parallel(
 
     let mut proofs: Vec<Option<Proof<SC>>> = (0..num_segments).map(|_| None).collect();
     std::thread::scope(|scope| -> Result<()> {
+        // Only workers hold the receiver, so `send` fails once every worker has exited.
+        let shared_rx = rx;
         for _ in 0..workers {
-            let rx = Arc::clone(&rx);
+            let rx = Arc::clone(&shared_rx);
             let rtx = rtx.clone();
             scope.spawn(move || {
                 let engine = Engine::new(vm_pk.get_params());
@@ -83,6 +90,7 @@ pub fn prove_app_parallel(
                 }
             });
         }
+        drop(shared_rx);
         drop(rtx);
         for (
             idx,

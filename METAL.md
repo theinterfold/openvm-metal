@@ -70,9 +70,9 @@ With Metal on, the memory model charges the GPU working set, so the same budget 
 
 #### Parallel segment workers
 
-Proving several segments at once in one process also helps with Metal on: the CPU evaluates constraints for one segment while the GPU works on another. Each run proved the first 24 segments with a pipeline whose workers share the process's Rayon pool and Metal context. Metal runs used `OPENVM_METAL_POOL_GIB=4`. Each Metal worker count ran twice, up and then down, and upstream ran before and after them. The machine was not idle (load average 24–43), so upstream here is slower than in the table above.
+Proving several segments at once in one process also helps with Metal on: the CPU evaluates constraints for one segment while the GPU works on another. Each run proved the first 24 segments with a pipeline whose workers share the process's Rayon pool and Metal context. Metal runs used `OPENVM_METAL_POOL_GIB=4`. Each Metal worker count ran twice, up and then down, and upstream ran before and after them. The machine was not idle (load average 24–43). The wall-time column is the run's elapsed time divided by the 24 segments, with several segments in flight. It is not the latency of one segment proof, so it is not comparable to the per-segment medians in the table above.
 
-| Mode | Workers | Wall time per segment | Segment work for the guest, estimated | Peak RSS |
+| Mode | Workers | Wall time / segment count | Segment work for the guest, estimated | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
 | Upstream stark-backend v2.0.1 | 4 | 7.22 s | 49.0 min | 116 GB |
 | This fork, `OPENVM_METAL=1` | 1 | 1.72 s | 21.2 min | 12.5 GB |
@@ -80,7 +80,7 @@ Proving several segments at once in one process also helps with Metal on: the CP
 | This fork, `OPENVM_METAL=1` | 3 | 1.21 s | 14.9 min | 22 GB |
 | This fork, `OPENVM_METAL=1` | 4 | 1.16 s | 14.2 min | 26 GB |
 
-Wall time per segment includes trace generation and proving, because the pipeline overlaps preflight execution and trace generation with proving. On this segment work, four Metal workers are about 3.4× faster than four upstream workers. Most of the gain over one worker comes with the second. The same exclusions apply: metering, aggregation of 740 rather than 407 segments, and the wrapper. In a separate four-worker run, each of the 24 segment proofs passed the verifier against the application verifying key. That check does not cover the links between segments.
+The wall time includes trace generation and proving, because the pipeline overlaps preflight execution and trace generation with proving. On this segment work, four Metal workers are about 3.4× faster than four upstream workers. Most of the gain over one worker comes with the second. The same exclusions apply: metering, aggregation of 740 rather than 407 segments, and the wrapper. In a separate four-worker run, each of the 24 segment proofs passed the verifier against the application verifying key. That check does not cover the links between segments.
 
 #### End to end with the production worker
 

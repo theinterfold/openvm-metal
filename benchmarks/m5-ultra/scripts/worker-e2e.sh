@@ -14,6 +14,7 @@ set -uo pipefail
 CONFIG_DIR="${CONFIG_DIR:-$(dirname "$CONFIG")}"
 OUT="${OUT:-worker-e2e-$(date +%s)}"
 mkdir -p "$OUT"
+status=0
 for m in "$@"; do
   CFG="$CONFIG"
   case $m in
@@ -31,6 +32,9 @@ for m in "$@"; do
   env "${ENV[@]}" /usr/bin/time -l "$BIN" prove "$CFG" "$FIXTURE/input.bin" "$FIXTURE/journal.bin" "$OUT/seal-$m.bin" \
     2>&1 | while IFS= read -r line; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$line"; done > "$OUT/$m.txt"
   rc=${PIPESTATUS[0]}
+  [ "$rc" -ne 0 ] && status=1
   echo "$(date -u +%H:%M:%S) $m exit $rc, wall $(( $(date +%s) - start )) s; load $(sysctl -n vm.loadavg)" | tee -a "$OUT/progress.txt"
   grep -E "OpenVM:|maximum resident|peak memory footprint" "$OUT/$m.txt" | sed 's/^/    /' | tee -a "$OUT/progress.txt"
 done
+# Fail when any mode failed; the other modes still ran and logged.
+exit "$status"

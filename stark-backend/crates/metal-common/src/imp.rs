@@ -31,6 +31,7 @@ const SHADERS: &[&str] = &[
     include_str!("../shaders/stack.metal"),
     include_str!("../shaders/zerocheck.metal"),
     include_str!("../shaders/grind.metal"),
+    include_str!("../shaders/tracegen.metal"),
 ];
 
 /// Every kernel in [`SHADERS`]. All pipelines are built when the context starts, so a missing or
@@ -71,6 +72,15 @@ const KERNELS: &[&str] = &[
     "zc_round0_l3_b",
     "zc_round0_l4_a",
     "zc_round0_l4_b",
+    "tg_save",
+    "tg_alu",
+    "tg_lt",
+    "tg_shift",
+    "tg_loadstore",
+    "tg_beq",
+    "tg_blt",
+    "tg_mul",
+    "tg_mulh",
 ];
 
 /// A Metal operation that failed. Callers fall back to the CPU code.
@@ -86,7 +96,7 @@ impl std::fmt::Display for MetalError {
 impl std::error::Error for MetalError {}
 
 /// Apple Silicon page size. `newBufferWithBytesNoCopy` needs page-aligned memory.
-const PAGE: usize = 16 * 1024;
+pub const PAGE: usize = 16 * 1024;
 
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -814,4 +824,61 @@ unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 pub fn bytes_of<T: Pod>(value: &T) -> &[u8] {
     // SAFETY: `T: Pod` has no padding, so all `size_of::<T>()` bytes are initialized.
     unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }
+}
+
+/// A buffer that aliases host memory kernels may write; see [`MetalContext::buffer_alias_mut`].
+pub struct HostAliasMut<'a> {
+    buf: MetalBuffer,
+    _data: PhantomData<&'a mut [u32]>,
+}
+
+impl std::ops::Deref for HostAliasMut<'_> {
+    type Target = MetalBuffer;
+    fn deref(&self) -> &MetalBuffer {
+        &self.buf
+    }
+}
+
+impl MetalContext {
+    /// A buffer over `data` itself, without a copy, so kernels can write it. `data` must start on a
+    /// page boundary and be a whole number of pages; otherwise (or if Metal refuses) this fails and
+    /// the caller picks another route. `data` stays borrowed until the alias is dropped, so the
+    /// host cannot touch it while kernels may write it.
+    pub fn buffer_alias_mut<'a>(
+        &'static self,
+        data: &'a mut [u32],
+    ) -> Result<HostAliasMut<'a>, MetalError> {
+        autoreleasepool(|_| {
+            let bytes = std::mem::size_of_val(data);
+            let ptr = data.as_mut_ptr() as *mut c_void;
+            if bytes == 0
+                || !(ptr as usize).is_multiple_of(PAGE)
+                || !bytes.is_multiple_of(PAGE)
+                || bytes > self.max_buffer_len
+            {
+                return Err(MetalError(format!(
+                    "cannot alias {bytes} bytes at {ptr:p}: not page-aligned pages within the device limit"
+                )));
+            }
+            // SAFETY: `ptr` is non-null, page-aligned and valid for `bytes` bytes for 'a, which the
+            // returned alias borrows mutably; no deallocator, so Metal never frees the memory.
+            let raw = unsafe {
+                self.device
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        NonNull::new_unchecked(ptr),
+                        bytes,
+                        MTLResourceOptions::StorageModeShared,
+                        None,
+                    )
+            }
+            .ok_or_else(|| MetalError(format!("cannot alias {bytes} bytes of host memory")))?;
+            Ok(HostAliasMut {
+                buf: MetalBuffer {
+                    raw: RawBuffer::new(raw),
+                    len: bytes,
+                },
+                _data: PhantomData,
+            })
+        })
+    }
 }

@@ -1,0 +1,278 @@
+11:50:15 OpenVM: [11:50:15 UTC +0.0s] root proving key at ~/Documents/zk/openvm-metal/results/root-pk-cache-32: no cached key
+11:50:15 OpenVM: [11:50:15 UTC +0.0s] stage root key lookup: 0.0s (cache miss)
+11:50:16 OpenVM: [11:50:16 UTC +0.9s] stage keys and identity: 0.9s
+11:50:16 OpenVM: proving the application
+11:50:17 OpenVM: [11:50:17 UTC +1.4s] preflight started: the first segment is queued
+11:50:24 OpenVM: 171 segments, 4 proving workers
+11:50:24 OpenVM: [11:50:24 UTC +8.8s] stage metering: 7.8s, overlapped with preflight
+11:50:31 OpenVM: [11:50:31 UTC +16.0s] stage halo2 load: 16.0s (proving key and KZG parameters)
+11:50:42 OpenVM: [11:50:42 UTC +26.6s] segment 1 proved: trace 3.0s, proof 21.9s
+11:50:42 OpenVM: [11:50:42 UTC +26.7s] segment 0 proved: trace 1.7s, proof 23.6s
+11:50:42 OpenVM: [11:50:42 UTC +26.8s] segment 2 proved: trace 3.1s, proof 21.7s
+11:50:42 OpenVM: [11:50:42 UTC +26.9s] segment 3 proved: trace 3.3s, proof 21.1s
+11:50:55 OpenVM: [11:50:55 UTC +39.3s] segment 7 proved: trace 1.8s, proof 10.6s
+11:50:55 OpenVM: [11:50:55 UTC +39.4s] segment 4 proved: trace 2.8s, proof 10.1s
+11:50:55 OpenVM: [11:50:55 UTC +39.5s] segment 5 proved: trace 3.6s, proof 9.3s
+11:50:55 OpenVM: [11:50:55 UTC +39.7s] segment 6 proved: trace 2.6s, proof 10.3s
+11:50:56 OpenVM: [11:50:56 UTC +40.2s] stage root key: 39.3s (derived)
+11:50:56 OpenVM: [11:50:56 UTC +40.2s] root proving key saved to ~/Documents/zk/openvm-metal/results/root-pk-cache-32
+11:51:05 OpenVM: [11:51:05 UTC +49.6s] segment 8 proved: trace 1.3s, proof 9.0s
+11:51:07 OpenVM: [11:51:07 UTC +51.1s] segment 9 proved: trace 3.5s, proof 8.2s
+11:51:07 OpenVM: [11:51:07 UTC +51.2s] segment 11 proved: trace 2.5s, proof 9.1s
+11:51:07 OpenVM: [11:51:07 UTC +51.2s] segment 10 proved: trace 3.4s, proof 8.3s
+11:51:11 OpenVM: [11:51:11 UTC +55.3s] segment 12 proved: trace 1.0s, proof 4.7s
+11:51:11 OpenVM: [11:51:11 UTC +55.4s] segment 13 proved: trace 1.4s, proof 2.9s
+11:51:12 OpenVM: [11:51:12 UTC +56.6s] segment 15 proved: trace 2.6s, proof 2.8s
+11:51:14 OpenVM: [11:51:14 UTC +58.8s] segment 14 proved: trace 2.7s, proof 4.9s
+11:51:15 OpenVM: [11:51:15 UTC +59.3s] segment 16 proved: trace 1.2s, proof 2.8s
+11:51:18 OpenVM: [11:51:18 UTC +62.5s] segment 17 proved: trace 1.9s, proof 5.2s
+11:51:18 OpenVM: [11:51:18 UTC +62.6s] segment 18 proved: trace 1.5s, proof 4.5s
+11:51:19 OpenVM: [11:51:19 UTC +63.8s] segment 19 proved: trace 1.2s, proof 3.9s
+11:51:22 OpenVM: [11:51:22 UTC +66.6s] segment 20 proved: trace 1.5s, proof 5.8s
+11:51:22 OpenVM: [11:51:22 UTC +66.9s] segment 21 proved: trace 1.4s, proof 3.0s
+11:51:24 OpenVM: [11:51:24 UTC +68.7s] segment 22 proved: trace 2.0s, proof 4.1s
+11:51:25 OpenVM: [11:51:25 UTC +69.2s] segment 23 proved: trace 1.6s, proof 3.7s
+11:51:27 OpenVM: [11:51:27 UTC +71.8s] segment 24 proved: trace 1.1s, proof 4.1s
+11:51:27 OpenVM: [11:51:27 UTC +71.8s] segment 25 proved: trace 1.6s, proof 3.4s
+11:51:28 OpenVM: [11:51:28 UTC +72.9s] segment 26 proved: trace 1.2s, proof 2.9s
+11:51:31 OpenVM: [11:51:31 UTC +75.7s] segment 27 proved: trace 1.6s, proof 4.9s
+11:51:32 OpenVM: [11:51:32 UTC +76.8s] segment 29 proved: trace 1.8s, proof 3.1s
+11:51:33 OpenVM: [11:51:33 UTC +77.2s] segment 28 proved: trace 1.9s, proof 3.6s
+11:51:35 OpenVM: [11:51:35 UTC +79.5s] segment 30 proved: trace 1.6s, proof 5.0s
+11:51:35 OpenVM: [11:51:35 UTC +80.1s] segment 32 proved: trace 1.0s, proof 2.3s
+11:51:36 OpenVM: [11:51:36 UTC +80.5s] segment 31 proved: trace 1.1s, proof 3.7s
+11:51:38 OpenVM: [11:51:38 UTC +83.1s] segment 33 proved: trace 1.4s, proof 4.4s
+11:51:39 OpenVM: [11:51:39 UTC +83.2s] segment 34 proved: trace 1.1s, proof 2.6s
+11:51:43 OpenVM: [11:51:43 UTC +87.3s] segment 35 proved: trace 1.5s, proof 5.7s
+11:51:43 OpenVM: [11:51:43 UTC +87.3s] segment 36 proved: trace 1.8s, proof 5.0s
+11:51:44 OpenVM: [11:51:44 UTC +88.5s] segment 38 proved: trace 1.7s, proof 3.6s
+11:51:44 OpenVM: [11:51:44 UTC +88.6s] segment 37 proved: trace 1.5s, proof 4.0s
+11:51:49 OpenVM: [11:51:49 UTC +93.5s] segment 42 proved: trace 1.5s, proof 3.4s
+11:51:49 OpenVM: [11:51:49 UTC +93.5s] segment 39 proved: trace 1.2s, proof 5.0s
+11:51:49 OpenVM: [11:51:49 UTC +93.6s] segment 40 proved: trace 1.8s, proof 4.5s
+11:51:50 OpenVM: [11:51:50 UTC +94.8s] segment 41 proved: trace 2.3s, proof 4.0s
+11:51:54 OpenVM: [11:51:54 UTC +98.6s] segment 43 proved: trace 1.3s, proof 3.8s
+11:51:54 OpenVM: [11:51:54 UTC +98.6s] segment 44 proved: trace 2.7s, proof 2.4s
+11:51:55 OpenVM: [11:51:54 UTC +99.1s] segment 45 proved: trace 2.7s, proof 2.8s
+11:51:57 OpenVM: [11:51:57 UTC +102.0s] segment 46 proved: trace 2.2s, proof 5.0s
+11:51:59 OpenVM: [11:51:59 UTC +103.6s] segment 47 proved: trace 1.2s, proof 3.9s
+11:51:59 OpenVM: [11:51:59 UTC +103.7s] segment 48 proved: trace 1.9s, proof 3.2s
+11:51:59 OpenVM: [11:51:59 UTC +103.9s] segment 49 proved: trace 2.2s, proof 2.7s
+11:52:03 OpenVM: [11:52:03 UTC +107.7s] segment 50 proved: trace 1.1s, proof 4.6s
+11:52:03 OpenVM: [11:52:03 UTC +108.0s] segment 51 proved: trace 1.6s, proof 2.8s
+11:52:05 OpenVM: [11:52:05 UTC +109.3s] segment 52 proved: trace 1.9s, proof 3.7s
+11:52:05 OpenVM: [11:52:05 UTC +109.7s] segment 53 proved: trace 2.4s, proof 3.3s
+11:52:08 OpenVM: [11:52:08 UTC +112.9s] segment 54 proved: trace 1.2s, proof 4.0s
+11:52:09 OpenVM: [11:52:09 UTC +113.3s] segment 55 proved: trace 1.8s, proof 3.5s
+11:52:11 OpenVM: [11:52:11 UTC +115.5s] segment 57 proved: trace 1.4s, proof 4.3s
+11:52:11 OpenVM: [11:52:11 UTC +115.6s] segment 56 proved: trace 2.2s, proof 4.0s
+11:52:11 OpenVM: [11:52:11 UTC +115.8s] segment 58 proved: trace 1.1s, proof 1.7s
+11:52:15 OpenVM: [11:52:15 UTC +119.5s] segment 59 proved: trace 1.6s, proof 4.6s
+11:52:15 OpenVM: [11:52:15 UTC +119.6s] segment 60 proved: trace 2.0s, proof 2.2s
+11:52:16 OpenVM: [11:52:16 UTC +120.1s] segment 61 proved: trace 1.9s, proof 2.6s
+11:52:19 OpenVM: [11:52:19 UTC +123.3s] segment 62 proved: trace 2.4s, proof 5.1s
+11:52:20 OpenVM: [11:52:20 UTC +125.0s] segment 64 proved: trace 1.5s, proof 3.8s
+11:52:21 OpenVM: [11:52:21 UTC +125.2s] segment 63 proved: trace 2.1s, proof 3.5s
+11:52:21 OpenVM: [11:52:21 UTC +125.3s] segment 65 proved: trace 2.3s, proof 2.9s
+11:52:24 OpenVM: [11:52:24 UTC +128.9s] segment 66 proved: trace 1.0s, proof 4.5s
+11:52:24 OpenVM: [11:52:24 UTC +129.0s] segment 67 proved: trace 1.3s, proof 2.7s
+11:52:25 OpenVM: [11:52:25 UTC +129.3s] segment 68 proved: trace 1.9s, proof 2.3s
+11:52:27 OpenVM: [11:52:27 UTC +131.9s] segment 69 proved: trace 2.5s, proof 4.1s
+11:52:30 OpenVM: [11:52:30 UTC +134.8s] segment 71 proved: trace 1.5s, proof 4.2s
+11:52:30 OpenVM: [11:52:30 UTC +135.0s] segment 72 proved: trace 2.5s, proof 3.2s
+11:52:31 OpenVM: [11:52:31 UTC +135.1s] segment 70 proved: trace 2.2s, proof 4.1s
+11:52:32 OpenVM: [11:52:32 UTC +136.2s] segment 73 proved: trace 1.1s, proof 3.2s
+11:52:36 OpenVM: [11:52:36 UTC +140.5s] segment 74 proved: trace 1.4s, proof 4.3s
+11:52:36 OpenVM: [11:52:36 UTC +140.8s] segment 75 proved: trace 2.3s, proof 3.6s
+11:52:37 OpenVM: [11:52:37 UTC +141.3s] segment 76 proved: trace 2.9s, proof 3.3s
+11:52:37 OpenVM: [11:52:37 UTC +141.4s] segment 77 proved: trace 2.7s, proof 2.6s
+11:52:45 OpenVM: [11:52:45 UTC +149.8s] segment 79 proved: trace 2.7s, proof 6.3s
+11:52:45 OpenVM: [11:52:45 UTC +149.9s] segment 80 proved: trace 3.8s, proof 4.8s
+11:52:45 OpenVM: [11:52:45 UTC +150.0s] segment 78 proved: trace 2.1s, proof 7.3s
+11:52:46 OpenVM: [11:52:46 UTC +150.1s] segment 81 proved: trace 3.7s, proof 5.0s
+11:53:03 OpenVM: [11:53:03 UTC +167.4s] segment 85 proved: trace 2.8s, proof 14.5s
+11:53:03 OpenVM: [11:53:03 UTC +167.4s] segment 82 proved: trace 3.1s, proof 14.6s
+11:53:03 OpenVM: [11:53:03 UTC +167.4s] segment 83 proved: trace 4.0s, proof 13.5s
+11:53:03 OpenVM: [11:53:03 UTC +167.6s] segment 84 proved: trace 4.0s, proof 13.6s
+11:53:13 OpenVM: [11:53:13 UTC +177.7s] segment 87 proved: trace 4.6s, proof 5.7s
+11:53:13 OpenVM: [11:53:13 UTC +177.8s] segment 89 proved: trace 4.9s, proof 5.3s
+11:53:13 OpenVM: [11:53:13 UTC +177.8s] segment 88 proved: trace 4.6s, proof 5.8s
+11:53:13 OpenVM: [11:53:13 UTC +177.8s] segment 86 proved: trace 5.1s, proof 5.3s
+11:53:24 OpenVM: [11:53:24 UTC +188.6s] segment 92 proved: trace 4.9s, proof 5.9s
+11:53:24 OpenVM: [11:53:24 UTC +188.7s] segment 90 proved: trace 4.9s, proof 6.0s
+11:53:24 OpenVM: [11:53:24 UTC +188.7s] segment 91 proved: trace 4.9s, proof 6.0s
+11:53:24 OpenVM: [11:53:24 UTC +188.7s] segment 93 proved: trace 5.0s, proof 6.0s
+11:53:35 OpenVM: [11:53:35 UTC +199.2s] segment 97 proved: trace 3.2s, proof 7.3s
+11:53:35 OpenVM: [11:53:35 UTC +199.5s] segment 96 proved: trace 4.7s, proof 6.0s
+11:53:35 OpenVM: [11:53:35 UTC +199.6s] segment 94 proved: trace 3.3s, proof 7.7s
+11:53:35 OpenVM: [11:53:35 UTC +199.6s] segment 95 proved: trace 4.8s, proof 6.2s
+11:53:41 OpenVM: [11:53:41 UTC +206.0s] segment 98 proved: trace 2.3s, proof 4.5s
+11:53:43 OpenVM: [11:53:43 UTC +207.4s] segment 101 proved: trace 3.6s, proof 4.2s
+11:53:44 OpenVM: [11:53:44 UTC +208.7s] segment 100 proved: trace 3.6s, proof 5.5s
+11:53:44 OpenVM: [11:53:44 UTC +208.7s] segment 99 proved: trace 4.5s, proof 4.8s
+11:53:49 OpenVM: [11:53:49 UTC +213.5s] segment 102 proved: trace 1.4s, proof 6.1s
+11:53:49 OpenVM: [11:53:49 UTC +213.6s] segment 103 proved: trace 1.3s, proof 4.9s
+11:53:51 OpenVM: [11:53:51 UTC +215.4s] segment 105 proved: trace 3.1s, proof 3.7s
+11:53:53 OpenVM: [11:53:53 UTC +217.1s] segment 104 proved: trace 3.1s, proof 5.3s
+11:53:56 OpenVM: [11:53:56 UTC +220.8s] segment 107 proved: trace 2.2s, proof 5.0s
+11:53:56 OpenVM: [11:53:56 UTC +220.9s] segment 106 proved: trace 3.0s, proof 4.4s
+11:53:56 OpenVM: [11:53:56 UTC +220.9s] segment 108 proved: trace 2.1s, proof 3.4s
+11:53:58 OpenVM: [11:53:58 UTC +222.5s] segment 109 proved: trace 2.2s, proof 3.2s
+11:54:05 OpenVM: [11:54:05 UTC +229.9s] segment 110 proved: trace 3.3s, proof 5.8s
+11:54:06 OpenVM: [11:54:06 UTC +230.4s] segment 111 proved: trace 4.1s, proof 5.5s
+11:54:06 OpenVM: [11:54:06 UTC +230.5s] segment 113 proved: trace 3.3s, proof 4.7s
+11:54:06 OpenVM: [11:54:06 UTC +230.8s] segment 112 proved: trace 3.5s, proof 6.4s
+11:54:12 OpenVM: [11:54:12 UTC +236.1s] segment 114 proved: trace 1.8s, proof 4.4s
+11:54:12 OpenVM: [11:54:12 UTC +236.9s] segment 115 proved: trace 3.0s, proof 3.5s
+11:54:16 OpenVM: [11:54:16 UTC +240.1s] segment 116 proved: trace 3.4s, proof 6.3s
+11:54:16 OpenVM: [11:54:16 UTC +240.2s] segment 117 proved: trace 3.7s, proof 5.6s
+11:54:16 OpenVM: [11:54:16 UTC +240.8s] segment 118 proved: trace 1.7s, proof 3.0s
+11:54:21 OpenVM: [11:54:21 UTC +245.4s] segment 119 proved: trace 2.0s, proof 6.5s
+11:54:24 OpenVM: [11:54:24 UTC +248.7s] segment 120 proved: trace 2.6s, proof 6.0s
+11:54:24 OpenVM: [11:54:24 UTC +248.8s] segment 122 proved: trace 3.4s, proof 4.6s
+11:54:24 OpenVM: [11:54:24 UTC +248.9s] segment 121 proved: trace 3.6s, proof 5.1s
+11:54:30 OpenVM: [11:54:30 UTC +254.4s] segment 123 proved: trace 2.0s, proof 7.0s
+11:54:33 OpenVM: [11:54:33 UTC +257.6s] segment 124 proved: trace 4.1s, proof 4.9s
+11:54:33 OpenVM: [11:54:33 UTC +257.7s] segment 126 proved: trace 3.9s, proof 4.9s
+11:54:33 OpenVM: [11:54:33 UTC +257.7s] segment 125 proved: trace 3.9s, proof 5.0s
+11:54:34 OpenVM: [11:54:34 UTC +258.2s] segment 127 proved: trace 2.0s, proof 1.9s
+11:54:41 OpenVM: [11:54:41 UTC +265.1s] segment 129 proved: trace 2.0s, proof 5.4s
+11:54:41 OpenVM: [11:54:41 UTC +265.6s] segment 130 proved: trace 4.3s, proof 3.5s
+11:54:41 OpenVM: [11:54:41 UTC +265.6s] segment 128 proved: trace 2.6s, proof 5.3s
+11:54:41 OpenVM: [11:54:41 UTC +265.6s] segment 131 proved: trace 3.9s, proof 3.6s
+11:54:54 OpenVM: [11:54:54 UTC +278.2s] segment 134 proved: trace 2.7s, proof 9.9s
+11:54:55 OpenVM: [11:54:55 UTC +279.3s] segment 133 proved: trace 3.1s, proof 10.7s
+11:54:55 OpenVM: [11:54:55 UTC +279.6s] segment 132 proved: trace 4.1s, proof 10.4s
+11:54:55 OpenVM: [11:54:55 UTC +279.8s] segment 135 proved: trace 3.5s, proof 10.6s
+11:55:00 OpenVM: [11:55:00 UTC +284.8s] segment 136 proved: trace 1.4s, proof 5.1s
+11:55:00 OpenVM: [11:55:00 UTC +284.9s] segment 137 proved: trace 1.8s, proof 3.7s
+11:55:01 OpenVM: [11:55:01 UTC +285.4s] segment 138 proved: trace 2.8s, proof 3.0s
+11:55:02 OpenVM: [11:55:02 UTC +286.7s] segment 139 proved: trace 3.1s, proof 3.8s
+11:55:07 OpenVM: [11:55:07 UTC +291.5s] segment 141 proved: trace 2.0s, proof 4.7s
+11:55:07 OpenVM: [11:55:07 UTC +291.6s] segment 142 proved: trace 3.1s, proof 3.1s
+11:55:07 OpenVM: [11:55:07 UTC +291.7s] segment 140 proved: trace 3.0s, proof 3.9s
+11:55:08 OpenVM: [11:55:08 UTC +292.2s] segment 143 proved: trace 2.7s, proof 2.8s
+11:55:16 OpenVM: [11:55:16 UTC +300.2s] segment 144 proved: trace 3.1s, proof 5.5s
+11:55:16 OpenVM: [11:55:16 UTC +300.3s] segment 146 proved: trace 3.4s, proof 5.1s
+11:55:16 OpenVM: [11:55:16 UTC +300.3s] segment 147 proved: trace 3.7s, proof 4.4s
+11:55:16 OpenVM: [11:55:16 UTC +300.3s] segment 145 proved: trace 3.1s, proof 5.6s
+11:55:23 OpenVM: [11:55:23 UTC +307.6s] segment 148 proved: trace 3.2s, proof 4.1s
+11:55:23 OpenVM: [11:55:23 UTC +307.7s] segment 151 proved: trace 1.7s, proof 5.7s
+11:55:23 OpenVM: [11:55:23 UTC +307.7s] segment 150 proved: trace 3.5s, proof 3.8s
+11:55:24 OpenVM: [11:55:24 UTC +308.2s] segment 149 proved: trace 2.8s, proof 5.1s
+11:55:29 OpenVM: [11:55:29 UTC +313.6s] segment 152 proved: trace 2.3s, proof 3.7s
+11:55:30 OpenVM: [11:55:30 UTC +314.5s] segment 155 proved: trace 3.2s, proof 3.1s
+11:55:31 OpenVM: [11:55:30 UTC +315.1s] segment 154 proved: trace 2.1s, proof 5.4s
+11:55:31 OpenVM: [11:55:31 UTC +315.2s] segment 153 proved: trace 2.9s, proof 4.5s
+11:55:36 OpenVM: [11:55:36 UTC +320.4s] segment 156 proved: trace 1.5s, proof 5.2s
+11:55:37 OpenVM: [11:55:37 UTC +321.9s] segment 158 proved: trace 1.8s, proof 5.0s
+11:55:38 OpenVM: [11:55:38 UTC +322.2s] segment 157 proved: trace 3.3s, proof 4.5s
+11:55:39 OpenVM: [11:55:39 UTC +323.6s] segment 159 proved: trace 2.9s, proof 5.5s
+11:55:42 OpenVM: [11:55:42 UTC +327.0s] segment 160 proved: trace 1.4s, proof 5.2s
+11:55:42 OpenVM: [11:55:42 UTC +327.0s] segment 161 proved: trace 1.5s, proof 3.7s
+11:55:45 OpenVM: [11:55:45 UTC +329.8s] segment 163 proved: trace 2.4s, proof 3.8s
+11:55:46 OpenVM: [11:55:46 UTC +330.1s] segment 162 proved: trace 2.5s, proof 5.3s
+11:55:50 OpenVM: [11:55:50 UTC +334.2s] segment 165 proved: trace 2.8s, proof 4.3s
+11:55:50 OpenVM: [11:55:50 UTC +334.3s] segment 164 proved: trace 2.4s, proof 4.9s
+11:55:51 OpenVM: [11:55:51 UTC +335.1s] segment 166 proved: trace 1.6s, proof 3.7s
+11:55:53 OpenVM: [11:55:53 UTC +337.2s] segment 167 proved: trace 2.6s, proof 4.5s
+11:55:53 OpenVM: aggregating the application proof
+11:55:55 OpenVM: [11:55:55 UTC +339.6s] segment 169 proved: trace 2.4s, proof 2.9s
+11:55:55 OpenVM: [11:55:55 UTC +339.7s] segment 168 proved: trace 1.6s, proof 3.9s
+11:55:56 OpenVM: [11:55:56 UTC +340.7s] segment 170 proved: trace 2.4s, proof 3.1s
+11:55:56 OpenVM: [11:55:56 UTC +340.7s] leaf 0 (layer 1) aggregated 4 proofs: 3.5s
+11:55:58 OpenVM: [11:55:58 UTC +342.1s] leaf 2 (layer 1) aggregated 4 proofs: 2.4s
+11:55:58 OpenVM: [11:55:58 UTC +342.2s] leaf 1 (layer 1) aggregated 4 proofs: 2.5s
+11:55:59 OpenVM: [11:55:59 UTC +343.6s] leaf 4 (layer 1) aggregated 4 proofs: 2.9s
+11:55:59 OpenVM: [11:55:59 UTC +343.7s] leaf 3 (layer 1) aggregated 4 proofs: 3.0s
+11:56:00 OpenVM: [11:56:00 UTC +344.9s] leaf 6 (layer 1) aggregated 4 proofs: 2.8s
+11:56:00 OpenVM: [11:56:00 UTC +344.9s] leaf 5 (layer 1) aggregated 4 proofs: 2.8s
+11:56:02 OpenVM: [11:56:02 UTC +346.5s] leaf 8 (layer 1) aggregated 4 proofs: 2.8s
+11:56:02 OpenVM: [11:56:02 UTC +346.5s] leaf 7 (layer 1) aggregated 4 proofs: 2.8s
+11:56:03 OpenVM: [11:56:03 UTC +347.9s] leaf 9 (layer 1) aggregated 4 proofs: 3.0s
+11:56:03 OpenVM: [11:56:03 UTC +347.9s] leaf 10 (layer 1) aggregated 4 proofs: 3.0s
+11:56:05 OpenVM: [11:56:05 UTC +349.2s] leaf 11 (layer 1) aggregated 4 proofs: 2.8s
+11:56:05 OpenVM: [11:56:05 UTC +349.2s] leaf 12 (layer 1) aggregated 4 proofs: 2.8s
+11:56:06 OpenVM: [11:56:06 UTC +350.6s] leaf 14 (layer 1) aggregated 4 proofs: 2.6s
+11:56:06 OpenVM: [11:56:06 UTC +350.7s] leaf 13 (layer 1) aggregated 4 proofs: 2.8s
+11:56:07 OpenVM: [11:56:07 UTC +351.9s] leaf 16 (layer 1) aggregated 4 proofs: 2.6s
+11:56:07 OpenVM: [11:56:07 UTC +351.9s] leaf 15 (layer 1) aggregated 4 proofs: 2.7s
+11:56:09 OpenVM: [11:56:09 UTC +353.4s] leaf 17 (layer 1) aggregated 4 proofs: 2.9s
+11:56:09 OpenVM: [11:56:09 UTC +353.5s] leaf 18 (layer 1) aggregated 4 proofs: 2.8s
+11:56:10 OpenVM: [11:56:10 UTC +355.0s] leaf 20 (layer 1) aggregated 4 proofs: 3.1s
+11:56:10 OpenVM: [11:56:10 UTC +355.1s] leaf 19 (layer 1) aggregated 4 proofs: 3.2s
+11:56:12 OpenVM: [11:56:12 UTC +356.6s] leaf 21 (layer 1) aggregated 4 proofs: 3.1s
+11:56:12 OpenVM: [11:56:12 UTC +356.6s] leaf 22 (layer 1) aggregated 4 proofs: 3.1s
+11:56:14 OpenVM: [11:56:14 UTC +358.1s] leaf 24 (layer 1) aggregated 4 proofs: 3.0s
+11:56:14 OpenVM: [11:56:14 UTC +358.1s] leaf 23 (layer 1) aggregated 4 proofs: 3.1s
+11:56:15 OpenVM: [11:56:15 UTC +359.8s] leaf 26 (layer 1) aggregated 4 proofs: 3.2s
+11:56:15 OpenVM: [11:56:15 UTC +359.9s] leaf 25 (layer 1) aggregated 4 proofs: 3.3s
+11:56:17 OpenVM: [11:56:17 UTC +361.5s] leaf 27 (layer 1) aggregated 4 proofs: 3.4s
+11:56:17 OpenVM: [11:56:17 UTC +361.5s] leaf 28 (layer 1) aggregated 4 proofs: 3.4s
+11:56:18 OpenVM: [11:56:18 UTC +362.9s] leaf 29 (layer 1) aggregated 4 proofs: 3.1s
+11:56:18 OpenVM: [11:56:18 UTC +362.9s] leaf 30 (layer 1) aggregated 4 proofs: 3.1s
+11:56:20 OpenVM: [11:56:20 UTC +364.3s] leaf 31 (layer 1) aggregated 4 proofs: 2.8s
+11:56:20 OpenVM: [11:56:20 UTC +364.3s] leaf 32 (layer 1) aggregated 4 proofs: 2.8s
+11:56:21 OpenVM: [11:56:21 UTC +365.7s] leaf 34 (layer 1) aggregated 4 proofs: 2.8s
+11:56:21 OpenVM: [11:56:21 UTC +365.7s] leaf 33 (layer 1) aggregated 4 proofs: 2.9s
+11:56:23 OpenVM: [11:56:23 UTC +367.1s] leaf 35 (layer 1) aggregated 4 proofs: 2.8s
+11:56:23 OpenVM: [11:56:23 UTC +367.1s] leaf 36 (layer 1) aggregated 4 proofs: 2.8s
+11:56:24 OpenVM: [11:56:24 UTC +368.4s] leaf 37 (layer 1) aggregated 4 proofs: 2.7s
+11:56:24 OpenVM: [11:56:24 UTC +368.4s] leaf 38 (layer 1) aggregated 4 proofs: 2.7s
+11:56:25 OpenVM: [11:56:25 UTC +370.0s] leaf 40 (layer 1) aggregated 4 proofs: 2.9s
+11:56:25 OpenVM: [11:56:25 UTC +370.0s] leaf 39 (layer 1) aggregated 4 proofs: 2.9s
+11:56:27 OpenVM: [11:56:27 UTC +371.2s] leaf 41 (layer 1) aggregated 4 proofs: 2.8s
+11:56:27 OpenVM: [11:56:27 UTC +371.2s] leaf 42 (layer 1) aggregated 3 proofs: 2.8s
+11:56:28 OpenVM: [11:56:28 UTC +372.5s] internal-for-leaf 0 (layer 2) aggregated 3 proofs: 2.5s
+11:56:28 OpenVM: [11:56:28 UTC +372.5s] internal-for-leaf 1 (layer 2) aggregated 3 proofs: 2.5s
+11:56:29 OpenVM: [11:56:29 UTC +373.4s] internal-for-leaf 3 (layer 2) aggregated 3 proofs: 2.2s
+11:56:29 OpenVM: [11:56:29 UTC +373.4s] internal-for-leaf 2 (layer 2) aggregated 3 proofs: 2.2s
+11:56:30 OpenVM: [11:56:30 UTC +374.4s] internal-for-leaf 4 (layer 2) aggregated 3 proofs: 1.8s
+11:56:30 OpenVM: [11:56:30 UTC +374.4s] internal-for-leaf 5 (layer 2) aggregated 3 proofs: 1.9s
+11:56:31 OpenVM: [11:56:31 UTC +375.4s] internal-for-leaf 6 (layer 2) aggregated 3 proofs: 2.0s
+11:56:31 OpenVM: [11:56:31 UTC +375.5s] internal-for-leaf 7 (layer 2) aggregated 3 proofs: 2.0s
+11:56:32 OpenVM: [11:56:32 UTC +376.5s] internal-for-leaf 9 (layer 2) aggregated 3 proofs: 2.1s
+11:56:32 OpenVM: [11:56:32 UTC +376.5s] internal-for-leaf 8 (layer 2) aggregated 3 proofs: 2.1s
+11:56:33 OpenVM: [11:56:33 UTC +377.5s] internal-for-leaf 10 (layer 2) aggregated 3 proofs: 2.1s
+11:56:33 OpenVM: [11:56:33 UTC +377.6s] internal-for-leaf 11 (layer 2) aggregated 3 proofs: 2.1s
+11:56:34 OpenVM: [11:56:34 UTC +378.3s] internal-for-leaf 13 (layer 2) aggregated 3 proofs: 1.8s
+11:56:34 OpenVM: [11:56:34 UTC +378.4s] internal-for-leaf 12 (layer 2) aggregated 3 proofs: 1.9s
+11:56:34 OpenVM: [11:56:34 UTC +379.1s] internal-for-leaf 14 (layer 2) aggregated 1 proofs: 1.5s
+11:56:35 OpenVM: [11:56:34 UTC +379.1s] internal-recursive 0 (layer 3) aggregated 3 proofs: 1.5s
+11:56:35 OpenVM: [11:56:35 UTC +379.8s] internal-recursive 1 (layer 3) aggregated 3 proofs: 1.5s
+11:56:35 OpenVM: [11:56:35 UTC +379.8s] internal-recursive 2 (layer 3) aggregated 3 proofs: 1.5s
+11:56:36 OpenVM: [11:56:36 UTC +380.4s] internal-recursive 3 (layer 3) aggregated 3 proofs: 1.3s
+11:56:36 OpenVM: [11:56:36 UTC +380.4s] internal-recursive 4 (layer 3) aggregated 3 proofs: 1.3s
+11:56:36 OpenVM: [11:56:36 UTC +380.8s] internal-recursive 0 (layer 4) aggregated 3 proofs: 1.0s
+11:56:36 OpenVM: [11:56:36 UTC +381.0s] internal-recursive 1 (layer 4) aggregated 2 proofs: 0.6s
+11:56:37 OpenVM: [11:56:37 UTC +381.5s] internal-recursive 0 (layer 5) aggregated 2 proofs: 0.5s
+11:56:37 OpenVM: [11:56:37 UTC +381.5s] stage application and aggregation: 380.5s
+11:56:37 OpenVM: [11:56:37 UTC +381.5s] application proofs done at +340.7s; producer: preflight 85.1s, memory snapshots 9.9s, waiting for a free worker 233.7s
+11:56:37 OpenVM: [11:56:37 UTC +381.6s] stage verify aggregated proof: 0.0s
+11:56:37 OpenVM: [11:56:37 UTC +381.6s] stage root key wait: 0.0s (waited for the background derivation)
+11:57:10 OpenVM: [11:57:10 UTC +414.6s] stage root proof: 33.0s
+11:57:10 OpenVM: generating the EVM proof
+11:57:10 OpenVM: [11:57:10 UTC +414.6s] stage halo2 load wait: 0.0s (waited for the background load)
+11:58:01 OpenVM: [11:58:01 UTC +465.3s] stage halo2_outer: 50.7s
+11:58:17 OpenVM: [11:58:17 UTC +481.2s] stage halo2_wrapper: 15.9s
+11:58:17 OpenVM: [11:58:17 UTC +481.2s] stage halo2 proof: 66.6s (outer proof and wrapper)
+11:58:17 [~/.cargo/git/checkouts/snark-verifier-5cc55660aeae13f6/6adabb6/snark-verifier-sdk/src/evm.rs:202:5] gas_cost = 337262
+11:58:17 OpenVM: verified the proof, the application identity, and the journal digest
+11:58:17       482.48 real      6558.07 user       884.67 sys
+11:58:17          41285419008  maximum resident set size
+11:58:17                    0  average shared memory size
+11:58:17                    0  average unshared data size
+11:58:17                    0  average unshared stack size
+11:58:17             39628689  page reclaims
+11:58:17                   27  page faults
+11:58:17                    0  swaps
+11:58:17                    0  block input operations
+11:58:17                    0  block output operations
+11:58:17                    0  messages sent
+11:58:17                    0  messages received
+11:58:17                    0  signals received
+11:58:17                  124  voluntary context switches
+11:58:17             17044070  involuntary context switches
+11:58:17       44837784118877  instructions retired
+11:58:17       29858973003905  cycles elapsed
+11:58:17         176864587848  peak memory footprint

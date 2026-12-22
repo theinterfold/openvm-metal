@@ -17,6 +17,10 @@ pub enum FailPoint {
     AfterKernel = 3,
     /// When the lookup histograms are checked, after the fill kernel wrote the rows.
     Check = 4,
+    /// Not a failure: changes one value the GPU wrote, for `OPENVM_METAL_CHECK=1` to find.
+    CorruptRow = 5,
+    /// Not a failure: adds one to a lookup count, for `OPENVM_METAL_CHECK=1` to find.
+    CorruptCount = 6,
 }
 
 static FAIL: AtomicU8 = AtomicU8::new(FailPoint::None as u8);

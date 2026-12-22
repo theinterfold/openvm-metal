@@ -3,7 +3,7 @@
 use std::{
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
         LazyLock,
     },
     time::Instant,
@@ -19,8 +19,9 @@ use openvm_metal_common::{
     bytes_of, context, parallel_copy, Arg, MetalContext, MetalError, Pod, PooledBuffer, PAGE,
 };
 use openvm_stark_backend::{
+    p3_field::PrimeCharacteristicRing,
     p3_matrix::{dense::RowMajorMatrix, Matrix},
-    prover::AirProvingContext,
+    prover::{metal::check_enabled, AirProvingContext},
 };
 use openvm_stark_sdk::config::baby_bear_poseidon2::{BabyBearPoseidon2Config, F};
 use rayon::prelude::*;
@@ -35,6 +36,26 @@ pub struct Lookups {
     pub range_checker: SharedVariableRangeCheckerChip,
     pub bitwise: Option<SharedBitwiseOperationLookupChip<8>>,
     pub range_tuple: Option<SharedRangeTupleCheckerChip<2>>,
+}
+
+impl Lookups {
+    /// Every counter, chip by chip.
+    fn counters(&self) -> impl Iterator<Item = (&'static str, &AtomicU32)> {
+        let range = self.range_checker.count.iter();
+        let bitwise = self.bitwise.iter();
+        let tuple = self.range_tuple.iter();
+        range
+            .map(|c| ("range checker", c))
+            .chain(bitwise.flat_map(|b| {
+                let range = b.count_range.iter().map(|c| ("bitwise range", c));
+                range.chain(b.count_xor.iter().map(|c| ("bitwise xor", c)))
+            }))
+            .chain(tuple.flat_map(|t| t.count.iter().map(|c| ("range tuple", &**c))))
+    }
+
+    fn counts(&self) -> Vec<u32> {
+        self.counters().map(|(_, c)| c.load(Relaxed)).collect()
+    }
 }
 
 /// What the GPU needs to know about one AIR.
@@ -158,6 +179,8 @@ enum Outcome {
 impl<FILLER: TraceFiller<F>> MetalChip<FILLER> {
     fn fill(&self, trace: &mut RowMajorMatrix<F>, rows_used: usize) {
         let width = trace.width();
+        // The kernel overwrites the records, so the CPU's copy of them is made first.
+        let check = check_enabled().then(|| (trace.clone(), self.spec.lookups.counts()));
         match self.fill_gpu(trace, rows_used) {
             Ok(Outcome::Filled { staged }) => {
                 GPU_CHIPS.fetch_add(1, Relaxed);
@@ -169,6 +192,9 @@ impl<FILLER: TraceFiller<F>> MetalChip<FILLER> {
                 trace.values[rows_used * width..]
                     .par_chunks_exact_mut(width)
                     .for_each(|row| self.cpu.inner.fill_dummy_trace_row(row));
+                if let Some((records, counts)) = check {
+                    self.check(trace, records, &counts, rows_used);
+                }
             }
             Ok(Outcome::Skipped) => {
                 CPU_CHIPS.fetch_add(1, Relaxed);
@@ -183,6 +209,46 @@ impl<FILLER: TraceFiller<F>> MetalChip<FILLER> {
                 self.fill_cpu(trace, rows_used);
             }
         }
+    }
+
+    /// `OPENVM_METAL_CHECK=1`: fills `records`, the arena as the executors left it, on the CPU and
+    /// panics unless its rows and lookup counts equal the GPU's. `before` holds the counters from
+    /// before the GPU's counts were added; they end up with this chip's counts added once.
+    fn check(
+        &self,
+        trace: &RowMajorMatrix<F>,
+        mut records: RowMajorMatrix<F>,
+        before: &[u32],
+        rows_used: usize,
+    ) {
+        let kernel = self.spec.kernel;
+        let lookups = &self.spec.lookups;
+        let gpu = lookups.counts();
+        for ((_, counter), &count) in lookups.counters().zip(before) {
+            counter.store(count, Relaxed);
+        }
+        self.fill_cpu(&mut records, rows_used);
+        if let Some(i) = (0..trace.values.len()).find(|&i| trace.values[i] != records.values[i]) {
+            let width = trace.width();
+            panic!(
+                "tracegen_metal_check: {kernel} differs in row {}, column {}",
+                i / width,
+                i % width
+            );
+        }
+        for (i, ((name, counter), &count)) in lookups.counters().zip(&gpu).enumerate() {
+            let cpu = counter.load(Relaxed);
+            assert!(
+                cpu == count,
+                "tracegen_metal_check: {kernel} differs in {name} count (counter {i}): \
+                 CPU {cpu}, GPU {count}"
+            );
+        }
+        tracing::info!(
+            kernel,
+            rows = rows_used,
+            "tracegen_metal_check: Metal matches CPU"
+        );
     }
 
     fn fill_cpu(&self, trace: &mut RowMajorMatrix<F>, rows_used: usize) {
@@ -327,6 +393,13 @@ impl<FILLER: TraceFiller<F>> MetalChip<FILLER> {
             };
         }
 
+        // Tests only: a wrong value or a wrong count that `OPENVM_METAL_CHECK=1` must catch.
+        if injected_failure(FailPoint::CorruptRow).is_err() {
+            trace.values[(rows_used / 2) * width] += F::ONE;
+        }
+        if injected_failure(FailPoint::CorruptCount).is_err() {
+            lookups.range_checker.count[0].fetch_add(1, Relaxed);
+        }
         hist.merge(&self.spec.lookups);
         let t_merge = started.elapsed();
 
@@ -481,7 +554,7 @@ impl Histograms {
     }
 }
 
-fn add_counts(counts: &[u32], atomics: &[std::sync::atomic::AtomicU32]) {
+fn add_counts(counts: &[u32], atomics: &[AtomicU32]) {
     counts
         .par_chunks(1 << 14)
         .zip(atomics.par_chunks(1 << 14))

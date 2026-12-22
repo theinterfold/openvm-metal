@@ -2505,6 +2505,7 @@ dependencies = [
  "openvm-metal-common",
  "p3-air",
  "p3-baby-bear",
+ "p3-bn254",
  "p3-challenger",
  "p3-dft",
  "p3-field",
@@ -2638,6 +2639,22 @@ dependencies = [
  "p3-poseidon2",
  "p3-symmetric",
  "rand 0.9.5",
+]
+
+[[package]]
+name = "p3-bn254"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "923bd91df7dd93481b4bfb53aa903d46d1a49d51160513472a5e95ca92ef1b46"
+dependencies = [
+ "num-bigint",
+ "p3-field",
+ "p3-poseidon2",
+ "p3-symmetric",
+ "p3-util",
+ "paste",
+ "rand 0.9.5",
+ "serde",
 ]
 
 [[package]]

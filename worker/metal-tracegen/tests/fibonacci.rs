@@ -24,10 +24,7 @@ use openvm_transpiler::{elf::Elf, FromElf};
 type Engine = BabyBearPoseidon2CpuEngine;
 type SC = BabyBearPoseidon2Config;
 
-const FIB_ELF: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../openvm/crates/sdk/programs/examples/fibonacci.elf"
-);
+const FIB_ELF: &[u8] = include_bytes!("../../fixtures/fibonacci.elf");
 /// Guest memory is 2^29 bytes.
 const MEM_SIZE: u32 = 1 << 29;
 
@@ -49,7 +46,7 @@ where
     VB: VmBuilder<Engine, VmConfig = SdkVmConfig>,
 {
     let config = SdkVmConfig::riscv32();
-    let elf = Elf::decode(&std::fs::read(FIB_ELF).unwrap(), MEM_SIZE).unwrap();
+    let elf = Elf::decode(FIB_ELF, MEM_SIZE).unwrap();
     let exe = Arc::new(VmExe::from_elf(elf, config.transpiler()).unwrap());
     let engine = Engine::new(app_params_with_100_bits_security(DEFAULT_APP_L_SKIP + 19));
     let (vm, pk) = VirtualMachine::new_with_keygen(engine, builder, config).unwrap();
@@ -59,6 +56,24 @@ where
 }
 
 type Ctx = ProvingContext<CpuBackend<SC>>;
+
+/// Sorts the rows of the Poseidon2 periphery trace. Its CPU chip lists them in the order of a
+/// concurrent hash map, which changes from run to run. The AIR constrains each row on its own, so any
+/// order is a valid trace, but the traces and commitments of two runs are only equal in a fixed one.
+fn sort_poseidon2_rows(ctx: &mut Ctx, names: &[String]) {
+    let mut sorted = 0;
+    for (air, trace) in &mut ctx.per_trace {
+        if !names[*air].starts_with("Poseidon2PeripheryAir") {
+            continue;
+        }
+        let main = &mut trace.common_main;
+        let mut rows: Vec<Vec<F>> = main.values.chunks(main.width).map(<[F]>::to_vec).collect();
+        rows.sort_unstable();
+        main.values = rows.concat();
+        sorted += 1;
+    }
+    assert_eq!(sorted, 1, "one Poseidon2 periphery trace");
+}
 
 /// Every segment's proving context, in order, and the proofs of the contexts.
 fn contexts<VB>(run: &mut Segmented<VB>, n: u64) -> (Vec<Ctx>, Vec<serde_json::Value>)
@@ -74,6 +89,12 @@ where
     let (segments, _) = interpreter.execute_metered(input(n), metered_ctx).unwrap();
     let mut state = instance.state_mut().take();
     let vm = &mut instance.vm;
+    let names: Vec<String> = run
+        .pk
+        .per_air
+        .iter()
+        .map(|pk| pk.air_name.clone())
+        .collect();
     let mut ctxs = vec![];
     let mut proofs = vec![];
     for segment in segments {
@@ -92,9 +113,10 @@ where
             )
             .unwrap();
         state = Some(to_state);
-        let ctx = vm
+        let mut ctx = vm
             .generate_proving_ctx(system_records, record_arenas)
             .unwrap();
+        sort_poseidon2_rows(&mut ctx, &names);
         let copy = ProvingContext::new(
             ctx.per_trace
                 .iter()

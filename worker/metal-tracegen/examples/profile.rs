@@ -3,8 +3,8 @@
 //! The guest is the fibonacci example, run for `--n` iterations under the metering limits of the
 //! prover, so the first segment is as large as the limits allow. For each builder the harness
 //! replays the segment `--reps` times (preflight, then trace generation), prints the wall time of
-//! every chip's trace generation and, with `--check`, compares the two builders' traces and
-//! checks them with a proof.
+//! every chip's trace generation. `--check` compares the two builders' traces; `--prove` proves the
+//! segment with each builder's traces and verifies the proofs.
 //!
 //! Usage: cargo run --release --example profile -- [--n 3000000] [--log-stacked 24]
 //!        [--builder cpu|metal|both] [--reps 3] [--check] [--prove]
@@ -45,10 +45,7 @@ use tracing_subscriber::{
 
 type Engine = BabyBearPoseidon2CpuEngine;
 
-const FIB_ELF: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../openvm/crates/sdk/programs/examples/fibonacci.elf"
-);
+const FIB_ELF: &[u8] = include_bytes!("../../fixtures/fibonacci.elf");
 /// Guest memory is 2^29 bytes.
 const MEM_SIZE: u32 = 1 << 29;
 
@@ -466,7 +463,7 @@ fn main() -> Result<()> {
     let mut config = SdkVmConfig::riscv32();
     // The prover's 32 GiB segment budget.
     config.system.config.segmentation_max_memory = 32 << 30;
-    let elf = Elf::decode(&std::fs::read(FIB_ELF)?, MEM_SIZE)?;
+    let elf = Elf::decode(FIB_ELF, MEM_SIZE)?;
     let exe = Arc::new(VmExe::from_elf(elf, config.transpiler())?);
 
     let mut cpu_ctx = None;

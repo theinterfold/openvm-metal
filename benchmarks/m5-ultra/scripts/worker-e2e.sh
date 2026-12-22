@@ -1,47 +1,82 @@
 #!/usr/bin/env bash
-# End to end: the production worker `interfold-openvm-prover prove` (app proof, leaf/internal aggregation,
-# root, Halo2 EVM proof, seal + journal verification) on the CRISP n3 fixture, built twice from the same source:
-# upstream stark-backend (CPU) and the openvm-metal fork with OPENVM_METAL=1. Takes the proof lock.
-# Usage: worker-e2e.sh [hz|up]...   (default: hz up)
+# End-to-end timing of the OpenVM worker's `prove` (application proof, leaf/internal aggregation, root,
+# Halo2 EVM proof, then seal and journal checks), as used for METAL.md.
+#
+# Usage: worker-e2e.sh MODE...
+#   up             worker built on upstream stark-backend v2.0.1 ($WORKER_UP)
+#   hz             the same worker built on this fork, OPENVM_METAL=1 ($WORKER_METAL)
+#   par<G>-w<N>[-p<P>][-g<K>][-n<E>]
+#                  worker/parallel-prover ($WORKER_PAR) with a G GiB segment budget, N workers, a
+#                  P GiB buffer pool (default 4), K segment proofs at once (default 1) and a ready
+#                  aggregation node first after E segments (default 0: never while segments wait),
+#                  e.g. par8-w4, par32-w3-p48, par32-w3-p48-g1-n2; G other than 8 reads
+#                  $CONFIG_DIR/prover-<G>g.json
+# Environment: CONFIG (worker config for 8 GiB), CONFIG_DIR, FIXTURE (dir with input.bin, journal.bin),
+# OUT (result dir), WORKER_UP, WORKER_METAL, WORKER_PAR (binaries). Other variables, such as
+# OPENVM_ROOT_PK, reach the worker.
 set -uo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SP="$HOME/Documents/zk/studio-prover"
-FX="$SP/fixtures/n3/execute"
-OUT="$ROOT/results/worker-e2e-$(date +%s)"
-MODES=("${@:-hz up}"); [ $# -eq 0 ] && MODES=(hz up)
+: "${CONFIG:?worker config JSON}" "${FIXTURE:?dir with input.bin and journal.bin}"
+CONFIG_DIR="${CONFIG_DIR:-$(dirname "$CONFIG")}"
+OUT="${OUT:-worker-e2e-$(date +%s)}"
+PAR='^par([0-9]+)-w([0-9]+)(-p([0-9]+))?(-g([0-9]+))?(-n([0-9]+))?$'
+
+# Sets BIN, ENV and CFG for a mode.
+select_mode() {
+  CFG="$CONFIG"
+  if [ "$1" = up ]; then
+    BIN="${WORKER_UP:?}"; ENV=(OPENVM_METAL=0)
+  elif [ "$1" = hz ]; then
+    BIN="${WORKER_METAL:?}"; ENV=(OPENVM_METAL=1 OPENVM_METAL_POOL_GIB=4)
+  elif [[ "$1" =~ $PAR ]]; then
+    BIN="${WORKER_PAR:?}"
+    ENV=(OPENVM_METAL=1 "PROVE_WORKERS=${BASH_REMATCH[2]}" "OPENVM_METAL_POOL_GIB=${BASH_REMATCH[4]:-4}"
+      "PROVE_PROOFS=${BASH_REMATCH[6]:-1}" "PROVE_NODE_EVERY=${BASH_REMATCH[8]:-0}")
+    [ "${BASH_REMATCH[1]}" = 8 ] || CFG="$CONFIG_DIR/prover-${BASH_REMATCH[1]}g.json"
+  else
+    echo "unknown mode $1" >&2
+    exit 2
+  fi
+}
+
+[ $# -gt 0 ] || { echo "no mode given" >&2; exit 2; }
+# Every mode is checked before the first one runs.
+for m in "$@"; do select_mode "$m"; done
 mkdir -p "$OUT"
-for f in "$HOME"/.crisp-cover-prover/state/e3-*; do [ -e "$f" ] && { echo "live round, refusing" >&2; exit 1; }; done
-mkdir /tmp/guest-avail-proof.lock || { echo "proof lock held" >&2; exit 1; }
-echo $$ > /tmp/guest-avail-proof.lock/pid
-trap 'pkill -f "openvm-prover prove $SP|parallel-prover prove " ; rm -rf /tmp/guest-avail-proof.lock' EXIT
-trap 'exit 143' TERM INT
-for m in "${MODES[@]}"; do
-  # par<budget>-w<workers>: parallel worker (segments + leaves), e.g. par8-w4, par16-w4, par32-w2.
-  CFG="$SP/prover.json"
-  case $m in
-    up) BIN="$ROOT/target-worker-up/release/interfold-openvm-prover"; ENV=(OPENVM_METAL=0) ;;
-    hz) BIN="$ROOT/target-worker-hz/release/interfold-openvm-prover"; ENV=(OPENVM_METAL=1 OPENVM_METAL_POOL_GIB=4) ;;
-    par*)
-      budget=${m#par}; budget=${budget%%-*}; w=${m##*-w}
-      BIN="$ROOT/target-worker-hz-par/release/interfold-openvm-prover"
-      ENV=(OPENVM_METAL=1 OPENVM_METAL_POOL_GIB=4 PROVE_WORKERS=$w)
-      [ "$budget" != 8 ] && CFG="$ROOT/experiments/prover-${budget}g.json" ;;
-  esac
-  # new<budget>-w<workers>-p<pool GiB>[-g<proofs at once>]: the merged branch, e.g. new32-w4-p48-g1. The root key cache
-  # stays under results/, not next to the production keys.
-  case $m in
-    new*)
-      IFS=- read -r b w p g <<< "$m"
-      BIN="${NEW_BIN:-$ROOT/target-worker-new/release/openvm-metal-parallel-prover}"
-      ENV=(OPENVM_METAL=1 OPENVM_METAL_POOL_GIB=${p#p} PROVE_WORKERS=${w#w} PROVE_PROOFS="${g#g}" OPENVM_ROOT_PK="$ROOT/results/root-pk-cache-${b#new}")
-      CFG="$SP/prover.json"; [ "${b#new}" != 8 ] && CFG="$ROOT/experiments/prover-${b#new}g.json" ;;
-  esac
-  echo "$(date -u +%H:%M:%S) $m start; load $(sysctl -n vm.loadavg)" | tee -a "$OUT/progress.log"
+
+# The timed run in progress: `time`, whose only child is the worker.
+timer=
+interrupted() {
+  if [ -n "$timer" ]; then
+    pkill -TERM -P "$timer"
+    wait "$timer"
+  fi
+  exit 130
+}
+trap interrupted INT TERM
+
+stamp() { while IFS= read -r line; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$line"; done; }
+
+status=0
+for m in "$@"; do
+  select_mode "$m"
+  echo "$(date -u +%H:%M:%S) $m start; load $(sysctl -n vm.loadavg)" | tee -a "$OUT/progress.txt"
   start=$(date +%s)
-  env "${ENV[@]}" /usr/bin/time -l "$BIN" prove "$CFG" "$FX/input.bin" "$FX/journal.bin" "$OUT/seal-$m.bin" \
-    2>&1 | while IFS= read -r line; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$line"; done > "$OUT/$m.log"
-  rc=${PIPESTATUS[0]}
-  echo "$(date -u +%H:%M:%S) $m exit $rc, wall $(( $(date +%s) - start )) s; load $(sysctl -n vm.loadavg)" | tee -a "$OUT/progress.log"
-  grep -E "OpenVM:|maximum resident" "$OUT/$m.log" | sed 's/^/    /' | tee -a "$OUT/progress.log"
+  pipe="$OUT/.$m.pipe"
+  rm -f "$pipe"
+  mkfifo "$pipe" || exit 1
+  stamp < "$pipe" > "$OUT/$m.txt" &
+  stamper=$!
+  env "${ENV[@]}" /usr/bin/time -l "$BIN" prove "$CFG" "$FIXTURE/input.bin" "$FIXTURE/journal.bin" "$OUT/seal-$m.bin" \
+    > "$pipe" 2>&1 &
+  timer=$!
+  wait "$timer"
+  rc=$?
+  timer=
+  wait "$stamper"
+  rm -f "$pipe"
+  [ "$rc" -ne 0 ] && status=1
+  echo "$(date -u +%H:%M:%S) $m exit $rc, wall $(( $(date +%s) - start )) s; load $(sysctl -n vm.loadavg)" | tee -a "$OUT/progress.txt"
+  grep -E "OpenVM:|maximum resident|peak memory footprint" "$OUT/$m.txt" | sed 's/^/    /' | tee -a "$OUT/progress.txt"
 done
-echo "$OUT"
+# Fail when any mode failed; the other modes still ran and logged.
+exit "$status"

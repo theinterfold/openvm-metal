@@ -36,7 +36,7 @@ Run `cargo +1.91.1 tree -e features -i openvm-stark-backend` in the application.
 | --- | --- |
 | `OPENVM_METAL=1` | Try the Metal kernels on supported inputs. |
 | `OPENVM_METAL=0` | Run the CPU paths. Start a new process to switch backends. |
-| `OPENVM_METAL_CHECK=1` | Compare accelerated results against CPU reference calculations. Use this outside timed runs. |
+| `OPENVM_METAL_CHECK=1` | Compare accelerated results against CPU reference calculations, including the rows and lookup counts of GPU traces. Use this outside timed runs. |
 | `OPENVM_METAL_POOL_GIB=48` | Retain up to 48 GiB of idle buffers for reuse. The default is 12 GiB. A limit below what one proof uses makes every proof allocate its buffers again: 32 GiB segments need about 48. This setting does not cap live allocations or total process memory. |
 | `OPENVM_METAL_RESIDENT=0` | Let Metal map pooled buffers for each command buffer instead of keeping them mapped (macOS 15 and later). For timing comparisons. |
 | `OPENVM_METAL_GRIND_MIN_BITS=16` | Proof-of-work searches with fewer bits stay on the CPU. |
@@ -155,6 +155,18 @@ End to end on the same 3-ballot fixture, 32 GiB segments, load average 21–33 a
 The first run also derived the root proving key, which the worker then caches. Segment proofs side by side evict each other's buffers, so `PROVE_PROOFS` defaults to 1 while `PROVE_WORKERS` threads build traces in parallel. The last two rows differ by less than runs vary.
 
 The table predates the BN254 kernels. With them, the root proof took 3.7 s instead of 25–33 s in a full verified run of the final code. That run shared the machine with large builds (load average 27–62; the unchanged Halo2 stage took 473 s), so its total of 17.4 min is not comparable with the table.
+
+#### Aggregating while segments wait
+
+The worker proves segments first, so with a full queue the segment proofs stay in memory until the last one is done. `PROVE_NODE_EVERY=N` runs a ready aggregation node after every N segments instead. Two rounds in the order shown, 3 workers, 1 proof at once, 48 GiB pool, load average 23–36 at the start of each run. Every run verified, with no fallbacks to the CPU.
+
+| `PROVE_NODE_EVERY` | First aggregation at | Segments and aggregation | Total | Peak memory footprint |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 (default) | 266 s, 198 s | 328 s, 249 s | 408 s, 337 s | 100.6 GB, 100.9 GB |
+| 2 | 9 s, 8 s | 323 s, 274 s | 398 s, 367 s | 110.1 GB, 109.2 GB |
+| 4 | 7 s, 8 s | 254 s, 258 s | 347 s, 376 s | 108.8 GB, 109.2 GB |
+
+Aggregating early raised the peak by 8–9 GB in every run: a node running beside a segment proof needs more memory than the waiting proofs. The times vary more between rounds than between settings, so the default stays 0. In these runs the root proof took 2.6–3.7 s.
 
 #### Where more time can come from
 

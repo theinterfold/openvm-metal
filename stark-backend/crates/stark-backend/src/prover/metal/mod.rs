@@ -10,6 +10,8 @@ mod merkle;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod ntt;
 #[cfg(all(feature = "metal", target_os = "macos"))]
+mod stacked;
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod whir;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -42,6 +44,10 @@ pub struct MetalStats {
     /// WHIR batched MLE conversions and `w_evals` accumulations.
     pub whir_gpu: u64,
     pub whir_fallback: u64,
+    /// Passes of the stacked opening reduction over a stacked matrix (round 0, the height
+    /// groups, the trace values), and Metal failures there.
+    pub stacked_gpu: u64,
+    pub stacked_fallback: u64,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -64,6 +70,10 @@ static NTT_FALLBACK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static WHIR_GPU: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 static WHIR_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static STACKED_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static STACKED_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// The counters since the process started; all zero without Metal.
 pub fn stats() -> MetalStats {
@@ -80,6 +90,8 @@ pub fn stats() -> MetalStats {
             ntt_fallback: NTT_FALLBACK.load(Relaxed),
             whir_gpu: WHIR_GPU.load(Relaxed),
             whir_fallback: WHIR_FALLBACK.load(Relaxed),
+            stacked_gpu: STACKED_GPU.load(Relaxed),
+            stacked_fallback: STACKED_FALLBACK.load(Relaxed),
         }
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -97,6 +109,7 @@ pub(crate) enum Path {
     Merkle,
     Ntt,
     Whir,
+    Stacked,
 }
 
 /// Records a Metal failure of `what` on `path`; the caller then runs the CPU code.
@@ -109,6 +122,7 @@ pub(crate) fn fallback(path: Path, what: &str, error: &dyn std::fmt::Display) {
         Path::Merkle => &MERKLE_FALLBACK,
         Path::Ntt => &NTT_FALLBACK,
         Path::Whir => &WHIR_FALLBACK,
+        Path::Stacked => &STACKED_FALLBACK,
     };
     counter.fetch_add(1, Relaxed);
 }
@@ -147,6 +161,8 @@ pub enum FailPoint {
     /// A GKR sumcheck challenge of one, in the third round of a layer (the host cannot derive the
     /// round polynomial then).
     GkrXiOne = 10,
+    /// A stacked reduction pass, after the GPU work and before its results are used.
+    Stacked = 11,
 }
 
 /// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.
@@ -398,6 +414,130 @@ where
     {
         let _ = (w, z0, gamma, zs);
         None
+    }
+}
+
+/// One trace of the stacked opening reduction: its slice of a stacked column (`row` is its first
+/// row, a multiple of `2^l_skip`) and its batching weights.
+#[derive(Clone, Copy, Debug)]
+pub struct StackedTrace<EF> {
+    pub col: usize,
+    pub row: usize,
+    pub lambda_eq: EF,
+    pub lambda_rot: Option<EF>,
+}
+
+/// Traces of one stacked matrix that share a height: `2^log_blocks` blocks of `2^l_skip` values
+/// each. `weights` has one value per block for the passes that take it.
+#[derive(Clone, Copy, Debug)]
+pub struct StackedSub<'a, EF> {
+    pub log_blocks: usize,
+    pub weights: &'a [EF],
+    pub traces: &'a [StackedTrace<EF>],
+}
+
+/// One stacked matrix (column-major, `height` rows) for the linear passes of the stacked opening
+/// reduction on the GPU. Each pass takes many [`StackedSub`] and runs as one command buffer; `None`
+/// from a pass means run the CPU code (not BabyBear, too small, or a Metal failure, which is
+/// counted in [`MetalStats`]). The matrix is only read.
+pub struct StackedGpu<'a> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    inner: stacked::Matrix<'a>,
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    _data: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> StackedGpu<'a> {
+    /// `None`: this matrix never runs on the GPU.
+    pub fn new<F: p3_field::Field>(
+        matrix: &'a crate::prover::ColMajorMatrix<F>,
+        l_skip: usize,
+    ) -> Option<Self> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            use crate::prover::MatrixDimensions;
+            if matrix.width() == 0 {
+                return None;
+            }
+            stacked::Matrix::new(&matrix.values, matrix.height(), l_skip)
+                .map(|inner| Self { inner })
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            let _ = (matrix, l_skip);
+            None
+        }
+    }
+
+    /// Per sub, `[sum_t lambda_eq_t u_t, sum_t lambda_rot_t u_t, sum_t lambda_rot_t v_t]`, each
+    /// `2^l_skip` values, with `u_t[z] = sum_x W[x] q_t[x, z]` and `v_t[z] = sum_x (W[x - 1] -
+    /// W[x]) q_t[x, z]` (`x - 1` wraps inside the sub's blocks), `W = weights`. The `v` and
+    /// rotation sums run over the traces with a rotation weight.
+    pub fn round0<EF: p3_field::Field>(
+        &self,
+        subs: &[StackedSub<'_, EF>],
+    ) -> Option<Vec<[Vec<EF>; 3]>> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            counted(self.inner.round0(subs), "stacked round 0")
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            let _ = subs;
+            None
+        }
+    }
+
+    /// Per sub, `[G_eq, G_rot]` of `2^log_blocks` values each: `G_eq[x] = sum_t lambda_eq_t
+    /// f_t[x]` and `G_rot[x] = sum_t lambda_rot_t f_t[x]` over the traces with a rotation weight,
+    /// where `f_t[x] = sum_z cz[z] q_t[x, z]`.
+    pub fn group_sums<EF: p3_field::Field>(
+        &self,
+        subs: &[StackedSub<'_, EF>],
+        cz: &[EF],
+    ) -> Option<Vec<[Vec<EF>; 2]>> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            counted(self.inner.group_sums(subs, cz), "stacked height groups")
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            let _ = (subs, cz);
+            None
+        }
+    }
+
+    /// Per sub and trace, `sum_z cz[z] sum_x W[x] q_t[x, z]` with `W = weights`.
+    pub fn trace_values<EF: p3_field::Field>(
+        &self,
+        subs: &[StackedSub<'_, EF>],
+        cz: &[EF],
+    ) -> Option<Vec<Vec<EF>>> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            counted(self.inner.trace_values(subs, cz), "stacked trace values")
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            let _ = (subs, cz);
+            None
+        }
+    }
+}
+
+/// Counts a finished GPU pass, or a failed one (the caller runs the CPU code for both `None`s).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn counted<T>(result: Result<Option<T>, openvm_metal_common::MetalError>, what: &str) -> Option<T> {
+    match result {
+        Ok(Some(out)) => {
+            STACKED_GPU.fetch_add(1, Relaxed);
+            Some(out)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            fallback(Path::Stacked, what, &e);
+            None
+        }
     }
 }
 

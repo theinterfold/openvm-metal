@@ -18,9 +18,7 @@
 
 use std::ops::Range;
 
-use p3_field::{
-    ExtensionField, Field, PackedValue, PrimeCharacteristicRing, TwoAdicField,
-};
+use p3_field::{ExtensionField, Field, PackedValue, PrimeCharacteristicRing, TwoAdicField};
 use p3_maybe_rayon::prelude::*;
 use p3_util::log2_strict_usize;
 
@@ -74,11 +72,31 @@ where
             coset_shifts,
         );
     }
+    let sums = window_sums(l_skip, q_cols, eq_rs, lambda_eqs, lambda_rots);
+    let has_rot = lambda_rots.iter().any(Option::is_some);
+    window_finish(l_skip, &sums, has_rot, pre_z, coset_shifts)
+}
+
+/// The three length-`2^l_skip` vectors `[A, B, C]` of a window (see the module comment): the
+/// window's columns must have `2^n_lift` blocks, `eq_rs.len() == 2^n_lift`.
+pub fn window_sums<F, EF>(
+    l_skip: usize,
+    q_cols: &[&[F]],
+    eq_rs: &[EF],
+    lambda_eqs: &[EF],
+    lambda_rots: &[Option<EF>],
+) -> [Vec<EF>; 3]
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F>,
+{
+    let n_skip = 1usize << l_skip;
+    let n_lift = log2_strict_usize(eq_rs.len());
     let blocks = 1usize << n_lift;
     let blocks_per_item = (ITEM_LEN >> l_skip).clamp(1, blocks);
     let items_per_col = blocks.div_ceil(blocks_per_item);
     let zero = || vec![EF::ZERO; n_skip];
-    let [a, b, c] = (0..q_cols.len() * items_per_col)
+    (0..q_cols.len() * items_per_col)
         .into_par_iter()
         .par_fold_reduce(
             || [zero(), zero(), zero()],
@@ -107,19 +125,36 @@ where
                 }
                 acc
             },
-        );
+        )
+}
 
+/// The coset values of a window from its [`window_sums`]; `has_rot`: some column has a rotation
+/// lambda.
+pub fn window_finish<F, EF>(
+    l_skip: usize,
+    sums: &[Vec<EF>; 3],
+    has_rot: bool,
+    pre_z: &[(EF, EF, EF)],
+    coset_shifts: &[F],
+) -> Vec<[EF; 2]>
+where
+    F: TwoAdicField,
+    EF: ExtensionField<F>,
+{
+    let n_skip = 1usize << l_skip;
+    let d = coset_shifts.len();
+    let [a, b, c] = sums;
     let twiddles = DftTwiddles::new(l_skip);
     let mut evals = vec![[EF::ZERO; 2]; d * n_skip];
-    let ta = coset_transforms(&a, &twiddles, coset_shifts);
+    let ta = coset_transforms(a, &twiddles, coset_shifts);
     for (c_idx, values) in ta.iter().enumerate() {
         for (z, &v) in values.iter().enumerate() {
             evals[z * d + c_idx][0] = pre_z[z * d + c_idx].0 * v;
         }
     }
-    if lambda_rots.iter().any(Option::is_some) {
-        let tb = coset_transforms(&b, &twiddles, coset_shifts);
-        let tc = coset_transforms(&c, &twiddles, coset_shifts);
+    if has_rot {
+        let tb = coset_transforms(b, &twiddles, coset_shifts);
+        let tc = coset_transforms(c, &twiddles, coset_shifts);
         for c_idx in 0..d {
             for z in 0..n_skip {
                 let (_, pr, p1) = pre_z[z * d + c_idx];
@@ -132,7 +167,7 @@ where
 
 /// `u[z] = sum_{x in xs} E_x q[x, z]` and, if `rot`, `v[z] = sum_{x in xs} D_x q[x, z]`, one
 /// basis coordinate of `E_x` and `D_x` at a time in packed base-field lanes.
-fn block_sums<F: Field, EF: ExtensionField<F>>(
+pub(crate) fn block_sums<F: Field, EF: ExtensionField<F>>(
     col: &[F],
     l_skip: usize,
     xs: Range<usize>,

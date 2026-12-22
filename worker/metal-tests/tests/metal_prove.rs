@@ -44,6 +44,12 @@ fn checked_gpu_proof_verifies() {
     // its GKR input stays on the CPU (and is checked against the original CPU code).
     assert_eq!(after.gkr_input_gpu, before.gkr_input_gpu, "{after:?}");
     assert_eq!(after.gkr_input_fallback, before.gkr_input_fallback, "{after:?}");
+    // Round 0 and the height groups of the stacked reduction, over the common main matrix.
+    assert!(
+        after.stacked_gpu - before.stacked_gpu >= 2,
+        "{before:?} -> {after:?}"
+    );
+    assert_eq!(after.stacked_fallback, before.stacked_fallback, "{after:?}");
     assert_eq!(after.ntt_fallback, before.ntt_fallback, "{after:?}");
     assert_eq!(after.whir_fallback, before.whir_fallback, "{after:?}");
     assert_eq!(after.merkle_fallback, before.merkle_fallback, "{after:?}");

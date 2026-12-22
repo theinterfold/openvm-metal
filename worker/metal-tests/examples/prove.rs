@@ -110,6 +110,7 @@ mod mac {
         let fallbacks = d.ntt_fallback
             + d.merkle_fallback
             + d.whir_fallback
+            + d.stacked_fallback
             + d.gkr_fallback
             + d.gkr_input_fallback;
         println!("GPU fallbacks to the CPU: {fallbacks}");
@@ -167,6 +168,8 @@ mod mac {
             ntt_fallback: b.ntt_fallback - a.ntt_fallback,
             whir_gpu: b.whir_gpu - a.whir_gpu,
             whir_fallback: b.whir_fallback - a.whir_fallback,
+            stacked_gpu: b.stacked_gpu - a.stacked_gpu,
+            stacked_fallback: b.stacked_fallback - a.stacked_fallback,
         }
     }
 }

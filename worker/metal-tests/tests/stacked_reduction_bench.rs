@@ -98,7 +98,7 @@ fn segment_sized_stacked_reduction() {
             1,
         )
     };
-    let data = CpuStackedPcsData::new(layout, matrix, tree);
+    let data = CpuStackedPcsData::new(layout, matrix.into(), tree);
 
     let mut rng = StdRng::seed_from_u64(99);
     let need_rot: Vec<bool> = (0..mats.len()).map(|i| i % 2 == 0).collect();

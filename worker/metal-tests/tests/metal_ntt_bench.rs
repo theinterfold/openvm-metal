@@ -10,7 +10,7 @@ use openvm_stark_backend::{
     p3_maybe_rayon::prelude::*,
     prover::{
         metal::{ef4_codeword, rs_commit, stats, whir_batched_mle, whir_w_accumulate},
-        ColMajorMatrix,
+        ColMajorMatrix, MatrixDimensions,
     },
 };
 use openvm_stark_sdk::p3_baby_bear::BabyBear;
@@ -88,7 +88,7 @@ fn ntt_whir_bench() {
         ColMajorMatrix::new(base(height * 8, 200), 8),
         ColMajorMatrix::new(base(height, 201), 1),
     ];
-    let refs: Vec<_> = mats.iter().collect();
+    let refs: Vec<_> = mats.iter().map(|m| (&m.values[..], m.width())).collect();
     let mut rng = StdRng::seed_from_u64(7);
     let mu: EF = rng.random();
     let mu_powers: Vec<EF> = mu.powers().take(9).collect();

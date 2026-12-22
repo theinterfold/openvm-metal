@@ -4,7 +4,7 @@
 use std::{any::TypeId, sync::OnceLock};
 
 use openvm_metal_common::{
-    bytes_of, Arg, MetalBuffer, MetalContext, MetalError, Pod, PooledBuffer,
+    bytes_of, Arg, Batch, MetalBuffer, MetalContext, MetalError, Pod, PooledBuffer,
 };
 use p3_baby_bear::{
     BabyBear, BABYBEAR_RC16_EXTERNAL_FINAL, BABYBEAR_RC16_EXTERNAL_INITIAL, BABYBEAR_RC16_INTERNAL,
@@ -13,7 +13,11 @@ use p3_field::{Field, PrimeCharacteristicRing};
 use p3_util::log2_strict_usize;
 use tracing::info_span;
 
-use super::{fallback, injected_failure, word, FailPoint, Path, MERKLE_GPU};
+use super::{
+    fallback, injected_failure,
+    store::{DigestLayers, PcsStore},
+    word, FailPoint, Path, MERKLE_GPU,
+};
 
 const DIGEST_BYTES: usize = 32;
 /// Rows wider than this go to the CPU; it keeps the shader's `start + 8` far from u32 overflow.
@@ -99,7 +103,10 @@ pub(super) fn available<F: 'static, Digest: 'static>() -> bool {
 /// Byte sizes of one GPU Merkle tree; see [`plan`].
 pub(super) struct MerklePlan {
     rows_bytes: usize,
-    digest_bytes: usize,
+    /// Layers below the query-stride layer (they only feed the layers above) and the others.
+    scratch_bytes: usize,
+    kept_bytes: usize,
+    log_rpq: usize,
 }
 
 /// The GPU tree handles BabyBear rows of 1 to 2^20 values, a power-of-two height from
@@ -125,13 +132,19 @@ pub(super) fn plan<F: 'static>(
     {
         return None;
     }
+    // Layer k has height >> k digests, back to back: the first log_rpq layers in the scratch
+    // buffer, the rest in the buffer the tree keeps.
+    let log_rpq = log2_strict_usize(rows_per_query);
+    let layer_digests = |lo: usize, hi: usize| (lo..hi).map(|k| height >> k).sum::<usize>();
+    let log_height = log2_strict_usize(height);
     let plan = MerklePlan {
         rows_bytes: vals_len.checked_mul(4)?,
-        // Leaves at digest index [0, height), then each layer right after the one before.
-        digest_bytes: height.checked_mul(2 * DIGEST_BYTES)?,
+        scratch_bytes: layer_digests(0, log_rpq).checked_mul(DIGEST_BYTES)?,
+        kept_bytes: layer_digests(log_rpq, log_height + 1).checked_mul(DIGEST_BYTES)?,
+        log_rpq,
     };
     let max = ctx.max_buffer_len();
-    (plan.rows_bytes <= max && plan.digest_bytes <= max).then_some(plan)
+    (plan.rows_bytes <= max && plan.scratch_bytes <= max && plan.kept_bytes <= max).then_some(plan)
 }
 
 pub(super) fn merkle_layers<F: Copy + Send + Sync + 'static>(
@@ -173,23 +186,154 @@ fn gpu_layers<F: Copy + Send + Sync + 'static>(
     Ok(tree.layers())
 }
 
-/// The digest layers of a finished GPU tree, as offsets into one pooled buffer.
-pub(super) struct GpuTree {
-    digests: PooledBuffer,
+/// The buffers of one GPU tree: digest layer `k` (`height >> k` digests) at a digest offset in
+/// `scratch` for `k < log_rpq`, else in `kept`.
+pub(super) struct TreeBufs {
+    scratch: PooledBuffer,
+    kept: PooledBuffer,
+    /// `(offset, digests)` of every layer in its buffer.
     offsets: Vec<(usize, usize)>,
     log_rpq: usize,
 }
 
+impl TreeBufs {
+    fn layer(&self, k: usize) -> (&PooledBuffer, usize, usize) {
+        let (offset, n) = self.offsets[k];
+        let buf = if k < self.log_rpq {
+            &self.scratch
+        } else {
+            &self.kept
+        };
+        (buf, offset, n)
+    }
+}
+
+/// The digest layers of a finished GPU tree, from the layer after the `rows_per_query`
+/// compressions to the root, in one pooled buffer.
+pub(super) struct GpuTree {
+    kept: PooledBuffer,
+    offsets: Vec<(usize, usize)>,
+}
+
 impl GpuTree {
-    /// The host layers, from the layer after the `rows_per_query` compressions to the root.
+    /// The layers as host copies.
     pub(super) fn layers<F: Copy>(&self) -> Vec<Vec<[F; 8]>> {
         // SAFETY: the GPU work finished; digests are 8 Montgomery words, the layout of [F; 8]
         // (callers check F is BabyBear).
-        let all = unsafe { self.digests.as_slice::<[F; 8]>() };
-        self.offsets[self.log_rpq..]
+        let all = unsafe { self.kept.as_slice::<[F; 8]>() };
+        self.offsets
             .iter()
             .map(|&(offset, n)| all[offset..offset + n].to_vec())
             .collect()
+    }
+
+    /// The layers, left in their pooled buffer.
+    pub(super) fn into_layers<F: Copy>(self) -> DigestLayers<[F; 8]> {
+        let len = self.offsets.last().map_or(0, |&(o, n)| o + n);
+        // SAFETY: the GPU work finished and wrote the first `len` digests (8 Montgomery words
+        // each, the layout of [F; 8] for BabyBear, which callers check); the spans are inside.
+        unsafe { DigestLayers::from_parts(PcsStore::from_pooled(self.kept, len), self.offsets) }
+    }
+}
+
+/// The buffers for a tree of `height` rows; see [`TreeBufs`].
+pub(super) fn tree_bufs(
+    ctx: &'static MetalContext,
+    plan: &MerklePlan,
+    height: usize,
+) -> Result<TreeBufs, MetalError> {
+    let log_height = log2_strict_usize(height);
+    let mut offsets = Vec::with_capacity(log_height + 1);
+    let (mut scratch_at, mut kept_at) = (0, 0);
+    for k in 0..=log_height {
+        let n = height >> k;
+        let at = if k < plan.log_rpq {
+            &mut scratch_at
+        } else {
+            &mut kept_at
+        };
+        offsets.push((*at, n));
+        *at += n;
+    }
+    Ok(TreeBufs {
+        scratch: ctx.pooled(plan.scratch_bytes)?,
+        kept: ctx.pooled(plan.kept_bytes)?,
+        offsets,
+        log_rpq: plan.log_rpq,
+    })
+}
+
+/// Records the hashing of the `height` rows of `width` words in `rows` and every layer's
+/// compression into `batch`. `plan` must come from [`plan`] for the same sizes.
+pub(super) fn encode_tree_in<'b>(
+    batch: &mut Batch<'_, 'b>,
+    bufs: &'b TreeBufs,
+    rows: &'b MetalBuffer,
+    width: usize,
+    height: usize,
+    rows_per_query: usize,
+) {
+    let log_height = log2_strict_usize(height);
+    let query_stride = height / rows_per_query;
+    let c = consts();
+    let prm = HashRowsParams {
+        width: width as u32,
+        height: height as u32,
+    };
+    let (leaves, leaves_at, _) = bufs.layer(0);
+    // SAFETY: `rows` holds height * width words (the caller's contract) and layer 0 has room for
+    // `height` digests; the kernel only reads `rows`.
+    unsafe {
+        batch.dispatch(
+            "p2_hash_rows",
+            &[
+                Arg::Buf(rows, 0),
+                Arg::Buf(leaves, leaves_at * DIGEST_BYTES),
+                Arg::Bytes(bytes_of(c)),
+                Arg::Bytes(bytes_of(&prm)),
+            ],
+            height,
+        )
+    };
+    for k in 0..log_height {
+        let (src, src_at, n) = bufs.layer(k);
+        let (dst, dst_at, _) = bufs.layer(k + 1);
+        let prm = CompressParams {
+            n: (n / 2) as u32,
+            qs: if k < bufs.log_rpq {
+                query_stride as u32
+            } else {
+                1
+            },
+        };
+        // SAFETY: layer k reads its n digests and writes the n / 2 of layer k + 1, which are
+        // other digests (each layer has its own range of its buffer).
+        unsafe {
+            batch.dispatch(
+                "p2_compress_layer",
+                &[
+                    Arg::Buf(src, src_at * DIGEST_BYTES),
+                    Arg::Buf(dst, dst_at * DIGEST_BYTES),
+                    Arg::Bytes(bytes_of(c)),
+                    Arg::Bytes(bytes_of(&prm)),
+                ],
+                n / 2,
+            )
+        };
+    }
+}
+
+/// The tree layers that stay, after the GPU work finished; the scratch layers go back to the pool.
+pub(super) fn finish_tree(bufs: TreeBufs) -> GpuTree {
+    let TreeBufs {
+        kept,
+        offsets,
+        log_rpq,
+        ..
+    } = bufs;
+    GpuTree {
+        kept,
+        offsets: offsets[log_rpq..].to_vec(),
     }
 }
 
@@ -203,67 +347,13 @@ pub(super) fn encode_tree(
     height: usize,
     rows_per_query: usize,
 ) -> Result<GpuTree, MetalError> {
-    let log_height = log2_strict_usize(height);
-    let log_rpq = log2_strict_usize(rows_per_query);
-    let query_stride = height / rows_per_query;
     assert!(
         rows.len() >= plan.rows_bytes,
         "openvm-metal: Merkle rows buffer too small"
     );
-
-    let digests = ctx.pooled(plan.digest_bytes)?;
-    let c = consts();
-    let mut offsets = Vec::with_capacity(log_height + 1);
-    ctx.run(|batch| {
-        let prm = HashRowsParams {
-            width: width as u32,
-            height: height as u32,
-        };
-        // SAFETY: `rows` holds height * width words and `digests` room for 2 * height digests;
-        // the kernel only reads `rows`.
-        unsafe {
-            batch.dispatch(
-                "p2_hash_rows",
-                &[
-                    Arg::Buf(rows, 0),
-                    Arg::Buf(&digests, 0),
-                    Arg::Bytes(bytes_of(c)),
-                    Arg::Bytes(bytes_of(&prm)),
-                ],
-                height,
-            )
-        };
-        let (mut offset, mut n) = (0, height);
-        offsets.push((offset, n));
-        for k in 0..log_height {
-            let prm = CompressParams {
-                n: (n / 2) as u32,
-                qs: if k < log_rpq { query_stride as u32 } else { 1 },
-            };
-            // SAFETY: layer k reads n digests at `offset` and writes n / 2 right after them,
-            // inside the 2 * height digests.
-            unsafe {
-                batch.dispatch(
-                    "p2_compress_layer",
-                    &[
-                        Arg::Buf(&digests, offset * DIGEST_BYTES),
-                        Arg::Buf(&digests, (offset + n) * DIGEST_BYTES),
-                        Arg::Bytes(bytes_of(c)),
-                        Arg::Bytes(bytes_of(&prm)),
-                    ],
-                    n / 2,
-                )
-            };
-            offset += n;
-            n /= 2;
-            offsets.push((offset, n));
-        }
-    })?;
-    Ok(GpuTree {
-        digests,
-        offsets,
-        log_rpq,
-    })
+    let bufs = tree_bufs(ctx, plan, height)?;
+    ctx.run(|batch| encode_tree_in(batch, &bufs, rows, width, height, rows_per_query))?;
+    Ok(finish_tree(bufs))
 }
 
 pub(super) fn permute<F: Copy + Send + Sync + 'static>(states: &mut [[F; 16]]) -> Option<()> {

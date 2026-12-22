@@ -32,8 +32,11 @@ pub mod stacked_reduction;
 #[doc(hidden)]
 pub mod stacked_round0;
 mod two_adic;
-mod whir;
+/// The WHIR opening prover, public for the differential tests.
+#[doc(hidden)]
+pub mod whir;
 
 pub use backend::*;
 pub use device::*;
 pub use error::CpuProverError;
+pub use pcs_data::{CpuStackedPcsData, StoredMatrix};

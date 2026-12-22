@@ -28,6 +28,7 @@ const SHADERS: &[&str] = &[
     include_str!("../shaders/whir.metal"),
     include_str!("../shaders/logup.metal"),
     include_str!("../shaders/stacked.metal"),
+    include_str!("../shaders/stack.metal"),
 ];
 
 /// Every kernel in [`SHADERS`]. All pipelines are built when the context starts, so a missing or
@@ -51,6 +52,12 @@ const KERNELS: &[&str] = &[
     "stacked_r0",
     "stacked_vt",
     "stacked_g",
+    "stack_tile",
+    "stack_zero",
+    "whir_cm_partials",
+    "whir_cm_fold",
+    "whir_pow_table",
+    "whir_eq_step",
 ];
 
 /// A Metal operation that failed. Callers fall back to the CPU code.

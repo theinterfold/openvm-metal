@@ -77,7 +77,7 @@ fn run(l_skip: usize, n_stack: usize, commits: &[Commit], seed: u64) -> (u64, u6
         cpu_data.push(
             openvm_stark_sdk::openvm_cpu_backend::pcs_data::CpuStackedPcsData::new(
                 data.layout.clone(),
-                data.matrix.clone(),
+                data.matrix.clone().into(),
                 tree,
             ),
         );

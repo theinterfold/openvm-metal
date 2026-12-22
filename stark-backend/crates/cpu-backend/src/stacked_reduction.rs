@@ -694,7 +694,7 @@ where
         let gpu = stacked_per_commit
             .iter()
             .copied()
-            .map(|d| StackedGpu::new(&d.matrix, l_skip))
+            .map(|d| StackedGpu::new(&d.matrix.values, d.matrix.height(), l_skip))
             .collect();
         let tails = stacked_per_commit
             .iter()

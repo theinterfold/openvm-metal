@@ -12,6 +12,9 @@ mod ntt;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod stacked;
 #[cfg(all(feature = "metal", target_os = "macos"))]
+mod stack;
+mod store;
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod whir;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -21,9 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// `OPENVM_METAL_FAULT` proof corruption). A prover that makes real proofs must refuse to run then.
 pub const TEST_HOOKS: bool = cfg!(feature = "metal-test-hooks");
 
+pub use store::{DigestLayers, PcsStore};
+
 /// A codeword (row-major values) and its Merkle digest layers, from the query-stride layer up,
-/// as the CPU backend's tree holds them.
-pub type Committed<F, V> = (Vec<V>, Vec<Vec<[F; 8]>>);
+/// as the CPU backend's tree holds them. Both stay in pooled Metal buffers when the GPU made them.
+pub type Committed<F, V> = (PcsStore<V>, DigestLayers<[F; 8]>);
 
 /// How often each GPU path ran, and how often a Metal failure sent it back to the CPU code.
 /// Inputs that are simply not for the GPU (too small, other fields) count as neither.
@@ -163,6 +168,14 @@ pub enum FailPoint {
     GkrXiOne = 10,
     /// A stacked reduction pass, after the GPU work and before its results are used.
     Stacked = 11,
+    /// The trace commit's stacking and RS encoding, after the GPU wrote the stacked matrix, the
+    /// codeword and the tree.
+    Stack = 12,
+    /// A WHIR sumcheck fold on the resident state, after the GPU wrote the folded values.
+    WhirFold = 13,
+    /// Only the WHIR resident sumcheck state: the evaluation form runs (the batched MLE and the
+    /// `w` updates may still use the GPU).
+    WhirState = 14,
 }
 
 /// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.
@@ -356,6 +369,37 @@ pub fn rs_commit<F: Copy + Send + Sync + 'static>(
     }
 }
 
+/// A trace commit made on the GPU: see [`stack_commit`].
+pub struct StackedCommit<F> {
+    /// The column-major stacked matrix, in a pooled buffer.
+    pub matrix: PcsStore<F>,
+    /// The row-major RS codeword of the stacked matrix.
+    pub codeword: PcsStore<F>,
+    /// The Merkle digest layers from the query-stride layer to the root.
+    pub layers: DigestLayers<[F; 8]>,
+}
+
+/// The trace commit on the GPU: stacks `traces` (row-major values and width, in the order the
+/// layout was made from) into the column-major stacked matrix `stacked_pcs::stacked_matrix` would
+/// make, RS-encodes it with blowup `2^log_blowup` and builds the Merkle tree of the codeword. The
+/// results stay in pooled buffers. `None`: run the CPU code. The traces are only read.
+pub fn stack_commit<F: Copy + Send + Sync + 'static>(
+    traces: &[(&[F], usize)],
+    layout: &crate::prover::stacked_pcs::StackedLayout,
+    log_blowup: usize,
+    rows_per_query: usize,
+) -> Option<StackedCommit<F>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        stack::stack_commit(traces, layout, log_blowup, rows_per_query)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (traces, layout, log_blowup, rows_per_query);
+        None
+    }
+}
+
 /// WHIR's `g` codeword on the GPU: the natural-order DFT of `coeffs` zero-padded to
 /// `2^log_rows` values, over `two_adic_generator(log_rows)`, and its Merkle tree with one
 /// extension value (4 base values) per row. `None`: run the CPU code.
@@ -377,9 +421,9 @@ pub fn ef4_codeword<F: Copy + Send + Sync + 'static, EF: Copy + Send + Sync + 's
 
 /// WHIR's batched MLE on the GPU: `sum_j mu_powers[j] * mle_j`, where `mle_j` is
 /// `Mle::coeffs_to_evals_inplace(eval_to_coeff_rs_message(l_skip, column_j))` and the columns run
-/// over `mats` in order. `None`: run the CPU code. The matrices are only read.
+/// over `mats` in order; each matrix is column-major values and its width. `None`: run the CPU code. The matrices are only read.
 pub fn whir_batched_mle<F, EF>(
-    mats: &[&crate::prover::ColMajorMatrix<F>],
+    mats: &[(&[F], usize)],
     mu_powers: &[EF],
     l_skip: usize,
 ) -> Option<Vec<EF>>
@@ -394,6 +438,66 @@ where
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     {
         let _ = (mats, mu_powers, l_skip);
+        None
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use whir::WhirState;
+
+/// WHIR's sumcheck state on the GPU (see [`WhirState::start`]).
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+pub struct WhirState<F, EF>(std::convert::Infallible, std::marker::PhantomData<(F, EF)>);
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+impl<F: p3_field::Field + 'static, EF: p3_field::ExtensionField<F>> WhirState<F, EF> {
+    pub fn len(&self) -> usize {
+        match self.0 {}
+    }
+    pub fn is_empty(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn f(&self) -> &[EF] {
+        match self.0 {}
+    }
+    pub fn m(&self) -> &[EF] {
+        match self.0 {}
+    }
+    pub fn round_evals(&self) -> [EF; 2] {
+        match self.0 {}
+    }
+    pub fn fold(&mut self, _alpha: EF, _next: bool) -> bool {
+        match self.0 {}
+    }
+    pub fn accumulate(&mut self, _z0: EF, _gamma: EF, _zs: &[F]) -> bool {
+        match self.0 {}
+    }
+    pub fn into_host(self) -> (Vec<EF>, Vec<EF>) {
+        match self.0 {}
+    }
+}
+
+/// WHIR's sumcheck state on the GPU: `f = sum_j mu_powers[j] * eval_to_coeff_rs_message(column_j)`
+/// over the columns of `mats` in order (each column-major values and its width) as multilinear
+/// coefficients, `w` with moments `evals_eq_hypercube(u)`, and the first round's partial sums.
+/// `None`: run the CPU code; nothing was changed.
+pub fn whir_start<F, EF>(
+    mats: &[(&[F], usize)],
+    mu_powers: &[EF],
+    u: &[EF],
+    l_skip: usize,
+) -> Option<WhirState<F, EF>>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        WhirState::start(mats, mu_powers, u, l_skip)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (mats, mu_powers, u, l_skip);
         None
     }
 }
@@ -448,23 +552,22 @@ pub struct StackedGpu<'a> {
 }
 
 impl<'a> StackedGpu<'a> {
-    /// `None`: this matrix never runs on the GPU.
+    /// `values` is the column-major matrix. `None`: this matrix never runs on the GPU.
     pub fn new<F: p3_field::Field>(
-        matrix: &'a crate::prover::ColMajorMatrix<F>,
+        values: &'a [F],
+        height: usize,
         l_skip: usize,
     ) -> Option<Self> {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
-            use crate::prover::MatrixDimensions;
-            if matrix.width() == 0 {
+            if values.is_empty() {
                 return None;
             }
-            stacked::Matrix::new(&matrix.values, matrix.height(), l_skip)
-                .map(|inner| Self { inner })
+            stacked::Matrix::new(values, height, l_skip).map(|inner| Self { inner })
         }
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         {
-            let _ = (matrix, l_skip);
+            let _ = (values, height, l_skip);
             None
         }
     }

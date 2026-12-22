@@ -6,7 +6,12 @@
 
 use openvm_stark_backend::{
     hasher::MerkleHasher,
-    prover::{error::StackedPcsError, ColMajorMatrix, MatrixDimensions},
+    prover::{
+        error::StackedPcsError,
+        metal::{DigestLayers, PcsStore},
+        stacked_pcs::StackedLayout,
+        MatrixDimensions,
+    },
 };
 use p3_baby_bear::BabyBear;
 use p3_dft::TwoAdicSubgroupDft;
@@ -16,7 +21,11 @@ use p3_maybe_rayon::prelude::*;
 use p3_util::log2_strict_usize;
 use tracing::instrument;
 
-use crate::{device::eval_to_coeff_cpu, two_adic::DftTwiddles};
+use crate::{
+    device::eval_to_coeff_cpu,
+    pcs_data::{stack_row_major, StoredMatrix},
+    two_adic::DftTwiddles,
+};
 
 /// Merkle tree with row-major codeword backing.
 ///
@@ -26,8 +35,8 @@ use crate::{device::eval_to_coeff_cpu, two_adic::DftTwiddles};
 /// proof construction and verification are identical.
 #[derive(Clone, Debug)]
 pub struct CpuMerkleTree<F, Digest> {
-    pub(crate) backing_matrix: RowMajorMatrix<F>,
-    pub(crate) digest_layers: Vec<Vec<Digest>>,
+    pub(crate) backing_matrix: StoredMatrix<F>,
+    pub(crate) digest_layers: DigestLayers<Digest>,
     pub(crate) rows_per_query: usize,
 }
 
@@ -51,6 +60,26 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
         backing_matrix: RowMajorMatrix<F>,
         digest_layers: Vec<Vec<Digest>>,
         rows_per_query: usize,
+    ) -> Self
+    where
+        Digest: Copy,
+    {
+        Self {
+            backing_matrix: backing_matrix.into(),
+            digest_layers: DigestLayers::from_vecs(digest_layers),
+            rows_per_query,
+        }
+    }
+
+    /// [`Self::from_raw_parts`] with the codeword and the layers in stores (host vectors or pooled
+    /// Metal buffers).
+    ///
+    /// # Safety
+    /// As [`Self::from_raw_parts`].
+    pub(crate) unsafe fn from_stores(
+        backing_matrix: StoredMatrix<F>,
+        digest_layers: DigestLayers<Digest>,
+        rows_per_query: usize,
     ) -> Self {
         Self {
             backing_matrix,
@@ -60,12 +89,12 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
     }
 
     /// Returns a reference to the row-major codeword matrix.
-    pub fn backing_matrix(&self) -> &RowMajorMatrix<F> {
+    pub fn backing_matrix(&self) -> &StoredMatrix<F> {
         &self.backing_matrix
     }
 
     /// Returns a reference to the digest layers.
-    pub fn digest_layers(&self) -> &Vec<Vec<Digest>> {
+    pub fn digest_layers(&self) -> &DigestLayers<Digest> {
         &self.digest_layers
     }
 
@@ -132,8 +161,8 @@ impl<F: Copy, Digest> CpuMerkleTree<F, Digest> {
             });
         }
 
-        let width = self.backing_matrix.width;
-        let height = self.backing_matrix.values.len() / width;
+        let width = self.backing_matrix.width();
+        let height = self.backing_matrix.height();
         let mut rows = Vec::with_capacity(self.rows_per_query);
         for t in 0..self.rows_per_query {
             let row_idx = t * query_stride + index;
@@ -247,12 +276,8 @@ pub(crate) fn metal_digest_layers<F: 'static, D: 'static>(
     // SAFETY: F is BabyBear (checked above).
     let bb_vals: &[BabyBear] =
         unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<BabyBear>(), vals.len()) };
-    let layers = openvm_stark_backend::prover::metal::merkle_layers(
-        bb_vals,
-        width,
-        height,
-        rows_per_query,
-    )?;
+    let layers =
+        openvm_stark_backend::prover::metal::merkle_layers(bb_vals, width, height, rows_per_query)?;
     if openvm_stark_backend::prover::metal::check_enabled() {
         let _span = tracing::info_span!("merkle_metal_check").entered();
         let cpu = build_digest_layers_packed_babybear(
@@ -266,7 +291,12 @@ pub(crate) fn metal_digest_layers<F: 'static, D: 'static>(
         tracing::info!(width, height, "merkle_metal_check: Metal matches CPU");
     }
     // SAFETY: D is [BabyBear; 8] (checked above).
-    Some(layers.into_iter().map(|layer| unsafe { reinterpret_vec(layer) }).collect())
+    Some(
+        layers
+            .into_iter()
+            .map(|layer| unsafe { reinterpret_vec(layer) })
+            .collect(),
+    )
 }
 
 /// Build Merkle digest layers from row hashes, dispatching to packed SIMD for
@@ -331,7 +361,7 @@ pub(crate) fn rs_encode_and_merkle_cpu<F, H>(
     hasher: &H,
     l_skip: usize,
     log_blowup: usize,
-    eval_matrix: &ColMajorMatrix<F>,
+    eval_matrix: &StoredMatrix<F>,
     rows_per_query: usize,
 ) -> CpuMerkleTree<F, H::Digest>
 where
@@ -397,7 +427,7 @@ where
 fn rs_codeword_cpu<F: TwoAdicField + Ord>(
     l_skip: usize,
     log_blowup: usize,
-    eval_matrix: &ColMajorMatrix<F>,
+    eval_matrix: &StoredMatrix<F>,
 ) -> RowMajorMatrix<F> {
     use p3_dft::Radix2DitParallel;
     use p3_matrix::dense::RowMajorMatrix as P3RowMajorMatrix;
@@ -449,7 +479,7 @@ fn rs_codeword_cpu<F: TwoAdicField + Ord>(
 fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
     l_skip: usize,
     log_blowup: usize,
-    eval_matrix: &ColMajorMatrix<F>,
+    eval_matrix: &StoredMatrix<F>,
     rows_per_query: usize,
 ) -> Option<CpuMerkleTree<F, D>> {
     use std::any::TypeId;
@@ -474,39 +504,120 @@ fn metal_rs_encode_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
         log_blowup,
         rows_per_query,
     )?;
+    check_gpu_commit(
+        l_skip,
+        log_blowup,
+        eval_matrix,
+        &rows,
+        &layers,
+        rows_per_query,
+    );
+    Some(tree_from_gpu(rows, layers, width, rows_per_query))
+}
+
+/// openvm-metal: stacking, RS encoding and the Merkle tree on the GPU for BabyBear Poseidon2 when
+/// Metal is on and the matrix is large enough; the stacked matrix, the codeword and the layers
+/// stay in pooled buffers. `None`: use the CPU code (nothing was changed).
+pub(crate) fn metal_stack_and_merkle<F: TwoAdicField + Ord + 'static, D: 'static>(
+    layout: &StackedLayout,
+    traces: &[(&[F], usize)],
+    log_blowup: usize,
+    rows_per_query: usize,
+) -> Option<(StoredMatrix<F>, CpuMerkleTree<F, D>)> {
+    use std::any::TypeId;
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>()
+        || TypeId::of::<D>() != TypeId::of::<[BabyBear; 8]>()
+    {
+        return None;
+    }
+    let out = openvm_stark_backend::prover::metal::stack_commit(
+        traces,
+        layout,
+        log_blowup,
+        rows_per_query,
+    )?;
+    // SAFETY: F is BabyBear (checked above).
+    let (matrix, codeword, layers) = unsafe {
+        (
+            out.matrix.cast::<F>(),
+            out.codeword.cast::<BabyBear>(),
+            out.layers.cast::<[BabyBear; 8]>(),
+        )
+    };
+    let matrix = StoredMatrix::new(matrix, layout.width());
     if openvm_stark_backend::prover::metal::check_enabled() {
-        let _span = tracing::info_span!("rs_metal_check").entered();
-        let cpu = rs_codeword_cpu(l_skip, log_blowup, eval_matrix);
-        // SAFETY: F is BabyBear (checked above).
-        let cpu_vals: &[BabyBear] = unsafe {
-            std::slice::from_raw_parts(cpu.values.as_ptr().cast::<BabyBear>(), cpu.values.len())
-        };
+        let _span = tracing::info_span!("stack_metal_check").entered();
+        let cpu = stack_row_major(layout, traces);
         assert!(
-            cpu_vals == rows.as_slice(),
-            "rs_metal_check: GPU codeword differs (width {width}, height {height})"
+            cpu.values[..] == matrix.values[..],
+            "stack_metal_check: GPU stacked matrix differs"
         );
-        let codeword_height = height << log_blowup;
-        let cpu_layers = build_digest_layers_packed_babybear(
-            hash_rows_packed_babybear(cpu_vals, width, codeword_height, codeword_height),
+        check_gpu_commit(
+            layout.l_skip(),
+            log_blowup,
+            &cpu,
+            &codeword,
+            &layers,
             rows_per_query,
         );
-        assert!(
-            cpu_layers == layers,
-            "rs_metal_check: GPU Merkle layers differ (width {width}, height {height})"
-        );
-        tracing::info!(width, height, "rs_metal_check: Metal matches CPU");
     }
-    // SAFETY: F is BabyBear and D is [BabyBear; 8] (checked above).
-    let rows: Vec<F> = unsafe { reinterpret_vec(rows) };
-    let layers = layers
-        .into_iter()
-        .map(|layer| unsafe { reinterpret_vec(layer) })
-        .collect();
+    let width = matrix.width();
+    Some((
+        matrix,
+        tree_from_gpu(codeword, layers, width, rows_per_query),
+    ))
+}
+
+/// `OPENVM_METAL_CHECK=1`: the CPU's codeword and Merkle layers of `eval_matrix` must equal the
+/// GPU's. `F` is BabyBear.
+pub(crate) fn check_gpu_commit<F: TwoAdicField + Ord>(
+    l_skip: usize,
+    log_blowup: usize,
+    eval_matrix: &StoredMatrix<F>,
+    rows: &[BabyBear],
+    layers: &DigestLayers<[BabyBear; 8]>,
+    rows_per_query: usize,
+) {
+    if !openvm_stark_backend::prover::metal::check_enabled() {
+        return;
+    }
+    let (height, width) = (eval_matrix.height(), eval_matrix.width());
+    let _span = tracing::info_span!("rs_metal_check").entered();
+    let cpu = rs_codeword_cpu(l_skip, log_blowup, eval_matrix);
+    // SAFETY: F is BabyBear (the caller's contract).
+    let cpu_vals: &[BabyBear] = unsafe {
+        std::slice::from_raw_parts(cpu.values.as_ptr().cast::<BabyBear>(), cpu.values.len())
+    };
+    assert!(
+        cpu_vals == rows,
+        "rs_metal_check: GPU codeword differs (width {width}, height {height})"
+    );
+    let codeword_height = height << log_blowup;
+    let cpu_layers = build_digest_layers_packed_babybear(
+        hash_rows_packed_babybear(cpu_vals, width, codeword_height, codeword_height),
+        rows_per_query,
+    );
+    assert!(
+        cpu_layers == layers.to_vecs(),
+        "rs_metal_check: GPU Merkle layers differ (width {width}, height {height})"
+    );
+    tracing::info!(width, height, "rs_metal_check: Metal matches CPU");
+}
+
+/// A tree over a codeword and layers the GPU made.
+///
+/// `F` must be BabyBear and `D` `[BabyBear; 8]`.
+pub(crate) fn tree_from_gpu<F, D>(
+    rows: PcsStore<BabyBear>,
+    layers: DigestLayers<[BabyBear; 8]>,
+    width: usize,
+    rows_per_query: usize,
+) -> CpuMerkleTree<F, D> {
+    // SAFETY: F is BabyBear and D is [BabyBear; 8] (the caller's contract).
+    let (rows, layers) = unsafe { (rows.cast::<F>(), layers.cast::<D>()) };
     // SAFETY: the GPU layers are the Merkle tree of `rows` (OPENVM_METAL_CHECK tests this), and
     // rows_per_query is forwarded from the validated SystemParams.
-    Some(unsafe {
-        CpuMerkleTree::from_raw_parts(RowMajorMatrix::new(rows, width), layers, rows_per_query)
-    })
+    unsafe { CpuMerkleTree::from_stores(StoredMatrix::new(rows, width), layers, rows_per_query) }
 }
 
 /// Scalar fallback for building Merkle digest layers.
@@ -665,7 +776,7 @@ mod tests {
         let tree = unsafe { CpuMerkleTree::from_raw_parts(mat, digest_layers, 1) };
 
         assert_eq!(tree.rows_per_query(), 1);
-        assert_eq!(tree.backing_matrix().width, 3);
+        assert_eq!(tree.backing_matrix().width(), 3);
         assert_eq!(tree.digest_layers().len(), 2);
         assert_eq!(tree.query_stride(), 2);
         assert_eq!(tree.proof_depth(), 1);

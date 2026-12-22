@@ -296,6 +296,8 @@ pub struct Settings {
     pub pending: usize,
     /// Segment proofs that may run at the same time.
     pub proofs: usize,
+    /// Segments after which a ready aggregation node goes first; see [`sched::Pool`].
+    pub node_every: usize,
 }
 
 /// Proves the guest and aggregates the segment proofs into the proof `AggProver::prove_vm`
@@ -328,6 +330,11 @@ pub fn prove_aggregated(
     let fan = Fanout {
         leaf: agg.agg_tree_config.num_children_leaf,
         internal: agg.agg_tree_config.num_children_internal,
+    };
+    let pool = sched::Pool {
+        workers,
+        pending: settings.pending,
+        node_every: settings.node_every,
     };
     let producer = |submitter: &mut Submitter<'_, SegmentWork<'_>>| -> Result<_> {
         let (tx, rx) = mpsc::channel();
@@ -399,8 +406,7 @@ pub fn prove_aggregated(
     };
 
     let stage = stages::Stage::begin("application and aggregation");
-    let (root, meta, (final_state, times)) =
-        sched::run(&work, fan, workers, settings.pending, producer)?;
+    let (root, meta, (final_state, times)) = sched::run(&work, fan, pool, producer)?;
     stage.end("");
     stages::line(format_args!(
         "application proofs done at +{:.1}s; producer: preflight {:.1}s, memory snapshots {:.1}s, \
@@ -448,37 +454,7 @@ mod tests {
         Sdk,
     };
     use openvm_stark_sdk::config::app_params_with_100_bits_security;
-    use std::path::PathBuf;
-
-    /// The SDK's fibonacci example: `FIBONACCI_ELF`, the sibling OpenVM checkout, or the SDK
-    /// crate in cargo's git checkouts.
-    fn fibonacci_elf() -> Option<Vec<u8>> {
-        let mut candidates = vec![];
-        if let Some(path) = std::env::var_os("FIBONACCI_ELF") {
-            candidates.push(PathBuf::from(path));
-        }
-        let example = "crates/sdk/programs/examples/fibonacci.elf";
-        candidates.push(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../openvm")
-                .join(example),
-        );
-        let cargo_home = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-        if let Some(checkouts) = cargo_home.map(|h| h.join("git/checkouts")) {
-            for repo in std::fs::read_dir(checkouts).into_iter().flatten().flatten() {
-                for rev in std::fs::read_dir(repo.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                {
-                    candidates.push(rev.path().join(example));
-                }
-            }
-        }
-        candidates.into_iter().find_map(|p| std::fs::read(p).ok())
-    }
+    const FIBONACCI_ELF: &[u8] = include_bytes!("../../fixtures/fibonacci.elf");
 
     /// An SDK over the SDK's own fibonacci example. A 1 GiB segment memory limit, set on the key
     /// as the worker sets its own, splits the guest into 16 segments; the default limit does not.
@@ -509,11 +485,7 @@ mod tests {
     /// `AggProver::prove_vm` returns for the same application proofs.
     #[test]
     fn the_aggregated_proof_of_a_multi_segment_guest_verifies() {
-        let Some(elf) = fibonacci_elf() else {
-            eprintln!("skipped: set FIBONACCI_ELF to the SDK's fibonacci.elf");
-            return;
-        };
-        let (sdk, exe, stdin) = fibonacci_sdk(&elf);
+        let (sdk, exe, stdin) = fibonacci_sdk(FIBONACCI_ELF);
         let baseline = sdk.prover(exe.clone()).unwrap().generate_baseline();
         let continuation = sdk
             .app_prover(exe.clone())
@@ -532,6 +504,7 @@ mod tests {
                 workers: 3,
                 pending: 1,
                 proofs: 1,
+                node_every: 4,
             },
             || Ok(()),
         )
@@ -554,11 +527,7 @@ mod tests {
 
     #[test]
     fn a_failing_check_stops_the_run_before_it_proves() {
-        let Some(elf) = fibonacci_elf() else {
-            eprintln!("skipped: set FIBONACCI_ELF to the SDK's fibonacci.elf");
-            return;
-        };
-        let (sdk, exe, stdin) = fibonacci_sdk(&elf);
+        let (sdk, exe, stdin) = fibonacci_sdk(FIBONACCI_ELF);
         let err = prove_aggregated(
             &sdk.app_pk().app_vm_pk,
             &sdk.agg_prover(),
@@ -568,6 +537,7 @@ mod tests {
                 workers: 2,
                 pending: 1,
                 proofs: 1,
+                node_every: 4,
             },
             || Err(eyre!("the Halo2 key failed to load")),
         )

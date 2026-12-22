@@ -7,7 +7,8 @@
 //! - `prepare <app.pk> <guest.vmexe> <new-dir>`: the aggregation key and the receipt identity.
 //! - `write-config <out.json> <app.pk> <guest.vmexe> <prepared-dir> <setup-dir> <segment-bytes>`:
 //!   the configuration every other action reads.
-//! - `probe`: succeeds when this build can use a GPU on this machine.
+//! - `probe`: succeeds when this build can use a CUDA GPU on this machine. The host picks its CUDA
+//!   path on success, so a Metal build fails it; `prove` reports what Metal did.
 //! - `check <config.json>`: loads every key and the verifier, before a service accepts work.
 //! - `execute <config.json> <input> <journal>`: runs the guest without proving and checks that it
 //!   reveals the journal's digest. A cheap check of a round, and of the guest against the host.
@@ -19,7 +20,8 @@
 //! (default 4) trace and prove segments and run every aggregation node as soon as its children are
 //! done (see `parallel.rs` and `sched.rs`), `PROVE_PENDING` bounds the queued segments (default
 //! `PROVE_WORKERS`), `PROVE_PROOFS` how many segment proofs run at once (default 1, traces are
-//! still built side by side), the Halo2 key and parameters load in the background from the start, and the
+//! still built side by side), `PROVE_NODE_EVERY` after how many segments a ready aggregation node goes
+//! first (0: only while no segment waits), the Halo2 key and parameters load in the background from the start, and the
 //! root proving key is cached next to the aggregation key (or at `OPENVM_ROOT_PK`, see
 //! `rootkey.rs`). The checks are the same.
 
@@ -462,6 +464,7 @@ fn prove(config: &Config, input_path: &Path) -> Result<EvmProof> {
         workers,
         pending: env_usize("PROVE_PENDING", workers).max(1),
         proofs: env_usize("PROVE_PROOFS", 1).max(1),
+        node_every: env_usize("PROVE_NODE_EVERY", 0),
     };
     eprintln!("OpenVM: proving the application");
     let (stark_proof, mut metadata) = parallel::prove_aggregated(
@@ -518,6 +521,7 @@ fn prove(config: &Config, input_path: &Path) -> Result<EvmProof> {
             aggregation.wrap_proof(proof, &mut metadata)
         })?;
     stage.end(format_args!("{retries} trace generation retries"));
+    report_metal();
 
     eprintln!("OpenVM: generating the EVM proof");
     let stage = stages::Stage::begin("halo2 load wait");
@@ -527,6 +531,26 @@ fn prove(config: &Config, input_path: &Path) -> Result<EvmProof> {
     let proof = halo2_prover.prove_for_evm(&root_proof)?;
     stage.end("outer proof and wrapper");
     Ok(proof)
+}
+
+/// Says whether Metal ran, apart from `probe`'s answer about CUDA. The Halo2 proof has no GPU steps.
+fn report_metal() {
+    let steps = openvm_stark_backend::prover::metal::stats();
+    let traces = openvm_metal_tracegen::stats();
+    if steps.gpu_steps() + traces.gpu_chips == 0 {
+        stages::line(format_args!(
+            "Metal did not run; {} steps fell back to the CPU",
+            steps.fallbacks() + traces.fallbacks
+        ));
+        return;
+    }
+    stages::line(format_args!(
+        "Metal ran {} proving steps and filled {} traces; fallbacks to the CPU: {} steps, {} traces",
+        steps.gpu_steps(),
+        traces.gpu_chips,
+        steps.fallbacks(),
+        traces.fallbacks
+    ));
 }
 
 fn main() -> Result<()> {

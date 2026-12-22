@@ -252,6 +252,8 @@ pub trait Executor: Sync {
 struct Shared<E: Executor> {
     segs: VecDeque<(usize, E::Seg)>,
     ready: VecDeque<Node<E::Proof>>,
+    /// Segments started since the last aggregation node.
+    segs_since_node: usize,
     agg: AggState<E::Proof>,
     result: Option<(E::Proof, TreeMeta)>,
     error: Option<String>,
@@ -260,7 +262,34 @@ struct Shared<E: Executor> {
 struct Queue<E: Executor> {
     shared: Mutex<Shared<E>>,
     cv: Condvar,
-    pending: usize,
+    pool: Pool,
+}
+
+/// How [`run`] schedules its work.
+#[derive(Clone, Copy, Debug)]
+pub struct Pool {
+    pub workers: usize,
+    /// Segment jobs that may be queued but not started.
+    pub pending: usize,
+    /// A ready aggregation node runs before the next segment once this many segments started since
+    /// the last node. 0: nodes run only while no segment waits.
+    pub node_every: usize,
+}
+
+impl<E: Executor> Shared<E> {
+    /// The next piece of work, if any is ready.
+    fn next(&mut self, node_every: usize) -> Option<Job<E>> {
+        let node_due = node_every > 0 && self.segs_since_node >= node_every;
+        if self.segs.is_empty() || node_due {
+            if let Some(node) = self.ready.pop_front() {
+                self.segs_since_node = 0;
+                return Some(Job::Node(node));
+            }
+        }
+        let (idx, job) = self.segs.pop_front()?;
+        self.segs_since_node += 1;
+        Some(Job::Seg(idx, job))
+    }
 }
 
 impl<E: Executor> Queue<E> {
@@ -305,7 +334,7 @@ impl<E: Executor> Submitter<'_, E> {
             if let Some(error) = &shared.error {
                 return Err(eyre!("stopped: {error}"));
             }
-            if shared.segs.len() < self.queue.pending {
+            if shared.segs.len() < self.queue.pool.pending {
                 break;
             }
             shared = self
@@ -351,13 +380,12 @@ fn worker_loop<E: Executor>(exec: &E, queue: &Queue<E>, id: usize) {
                 if shared.error.is_some() || shared.result.is_some() {
                     return;
                 }
-                if let Some((idx, job)) = shared.segs.pop_front() {
-                    // A slot opened for the producer.
-                    queue.cv.notify_all();
-                    break Job::<E>::Seg(idx, job);
-                }
-                if let Some(node) = shared.ready.pop_front() {
-                    break Job::Node(node);
+                if let Some(job) = shared.next(queue.pool.node_every) {
+                    if matches!(job, Job::Seg(..)) {
+                        // A slot opened for the producer.
+                        queue.cv.notify_all();
+                    }
+                    break job;
                 }
                 shared = queue.cv.wait(shared).unwrap_or_else(|e| e.into_inner());
             }
@@ -400,17 +428,14 @@ fn worker_loop<E: Executor>(exec: &E, queue: &Queue<E>, id: usize) {
     }
 }
 
-/// Runs `producer` on the calling thread while `workers` threads prove the segments it submits and
+/// Runs `producer` on the calling thread while `pool.workers` threads prove the segments it submits and
 /// then the aggregation tree above them. Returns the root proof, the tree's metadata and the
 /// producer's value. Fails with the first error from any thread; the other threads stop after
 /// their current job.
-///
-/// `pending` bounds the segment jobs that are queued but not started.
 pub fn run<E, T>(
     exec: &E,
     fan: Fanout,
-    workers: usize,
-    pending: usize,
+    pool: Pool,
     producer: impl FnOnce(&mut Submitter<'_, E>) -> Result<T>,
 ) -> Result<(E::Proof, TreeMeta, T)>
 where
@@ -421,16 +446,20 @@ where
         shared: Mutex::new(Shared {
             segs: VecDeque::new(),
             ready: VecDeque::new(),
+            segs_since_node: 0,
             agg: AggState::new(fan),
             result: None,
             error: None,
         }),
         cv: Condvar::new(),
-        pending: pending.max(1),
+        pool: Pool {
+            pending: pool.pending.max(1),
+            ..pool
+        },
     };
     let queue = &queue;
     let produced = std::thread::scope(|scope| {
-        for id in 0..workers.max(1) {
+        for id in 0..pool.workers.max(1) {
             scope.spawn(move || worker_loop(exec, queue, id));
         }
         let mut submitter = Submitter { queue, count: 0 };
@@ -559,6 +588,14 @@ mod tests {
         )
     }
 
+    fn pool(workers: usize, pending: usize) -> Pool {
+        Pool {
+            workers,
+            pending,
+            node_every: 0,
+        }
+    }
+
     fn run_fake(
         fake: &Fake,
         n: usize,
@@ -566,7 +603,7 @@ mod tests {
         workers: usize,
         pending: usize,
     ) -> Result<(String, TreeMeta)> {
-        run(fake, fan, workers, pending, |sub| {
+        run(fake, fan, pool(workers, pending), |sub| {
             for i in 0..n {
                 assert_eq!(sub.submit(i)?, i);
             }
@@ -633,7 +670,7 @@ mod tests {
     #[test]
     fn a_leaf_runs_before_the_last_segment_is_submitted() {
         let fake = Fake::new();
-        let (proof, _, ran_early) = run(&fake, FAN, 1, 1, |sub| {
+        let (proof, _, ran_early) = run(&fake, FAN, pool(1, 1), |sub| {
             for i in 0..4 {
                 sub.submit(i)?;
             }
@@ -729,7 +766,7 @@ mod tests {
     #[test]
     fn a_failing_producer_does_not_hang_the_workers() {
         let fake = Fake::new();
-        let err = run(&fake, FAN, 3, 1, |sub| {
+        let err = run(&fake, FAN, pool(3, 1), |sub| {
             sub.submit(0)?;
             sub.submit(1)?;
             Err::<(), _>(eyre!("metering failed"))
@@ -758,7 +795,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let err = run(&NoWorker, FAN, 2, 1, |sub| {
+        let err = run(&NoWorker, FAN, pool(2, 1), |sub| {
             for i in 0..100 {
                 sub.submit(i)?;
             }
@@ -804,7 +841,7 @@ mod tests {
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         };
-        run(&slow, FAN, 2, 3, |sub| {
+        run(&slow, FAN, pool(2, 3), |sub| {
             for i in 0..30 {
                 let now = slow.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 slow.peak.fetch_max(now, Ordering::SeqCst);
@@ -815,5 +852,66 @@ mod tests {
         .unwrap();
         // Queued (3) plus running (2) plus the one being submitted.
         assert!(slow.peak.load(Ordering::SeqCst) <= 6);
+    }
+
+    /// One worker with every segment queued before it starts: the order of the work is the
+    /// scheduler's choice alone.
+    fn order(node_every: usize) -> Vec<String> {
+        struct Log {
+            queued: (Mutex<bool>, Condvar),
+            done: Mutex<Vec<String>>,
+        }
+        impl Executor for Log {
+            type Seg = usize;
+            type Proof = ();
+            type Worker = ();
+            fn new_worker(&self, _: usize) -> Result<()> {
+                let (queued, cv) = &self.queued;
+                drop(cv.wait_while(queued.lock().unwrap(), |q| !*q).unwrap());
+                Ok(())
+            }
+            fn prove_segment(&self, _: &mut (), idx: usize, _: usize) -> Result<()> {
+                self.done.lock().unwrap().push(format!("s{idx}"));
+                Ok(())
+            }
+            fn aggregate(&self, _: &mut (), node: &Node<()>) -> Result<()> {
+                let name = format!("n{}.{}", node.layer, node.idx);
+                self.done.lock().unwrap().push(name);
+                Ok(())
+            }
+        }
+        let log = Log {
+            queued: (Mutex::new(false), Condvar::new()),
+            done: Mutex::new(vec![]),
+        };
+        let pool = Pool {
+            workers: 1,
+            pending: 12,
+            node_every,
+        };
+        run(&log, FAN, pool, |sub| {
+            for i in 0..12 {
+                sub.submit(i)?;
+            }
+            *log.queued.0.lock().unwrap() = true;
+            log.queued.1.notify_all();
+            Ok(())
+        })
+        .unwrap();
+        log.done.into_inner().unwrap()
+    }
+
+    #[test]
+    fn ready_nodes_take_turns_with_waiting_segments() {
+        let leaf = |order: &[String]| order.iter().position(|j| j == "n1.0").unwrap();
+        // Segments first: the first leaf waits for all twelve.
+        assert_eq!(leaf(&order(0)), 12);
+        // The first leaf is ready after four segments and due at once.
+        assert_eq!(leaf(&order(4)), 4);
+        // Every fifth segment: one more segment runs first.
+        assert_eq!(leaf(&order(5)), 5);
+        for every in [0, 1, 4, 5] {
+            assert_eq!(order(every).len(), order(0).len());
+        }
     }
 }

@@ -98,7 +98,7 @@ End to end, Metal was **2.5×** faster. Both runs produced a seal that the worke
 
 #### Parallel worker and larger segments
 
-A variant of the worker changed only how it schedules work. One producer runs metering, preflight execution and trace generation in order, while N workers prove segments. The leaf aggregation layer is proved by N threads. The internal layers, root, Halo2 proof and final checks are unchanged. The segment memory budget is a prover setting. With 16 GiB and 32 GiB budgets, the worker's `check` still matched the application VM commitment, which covers the application verifying key, and the aggregation key.
+A variant of the worker, [`worker/parallel-prover`](worker/parallel-prover), changed only how it schedules work. One producer runs metering, preflight execution and trace generation in order, while N workers prove segments. The leaf aggregation layer is proved by N threads. The internal layers, root, Halo2 proof and final checks are unchanged. The segment memory budget is a prover setting. With 16 GiB and 32 GiB budgets, the worker's `check` still matched the application VM commitment, which covers the application verifying key, and the aggregation key.
 
 First, the budget alone. With Metal on, the first eight segments at each budget ran twice, in opposite order. Load average was 26–36.
 
@@ -118,6 +118,8 @@ Then end to end with the production worker on the 3-ballot fixture, all with Met
 | Parallel, 32 GiB, 4 workers | 9.7 min | 1.7 min | 1.1 min | **12.5 min** | 79.5 GB | 142 GB |
 
 With 32 GiB segments and four workers, the full proof took 12.5 minutes, against 90.4 minutes for the upstream worker. Part of this gain is not specific to Metal. Scheduling and segment size would also speed up a CPU worker, and that combination was not measured. Four upstream workers were about 3.4× slower than four Metal workers on segment work (see above). Watch the 142 GB peak memory footprint on smaller machines.
+
+The run logs and per-segment JSON for these measurements are in [`benchmarks/m5-ultra`](benchmarks/m5-ultra). They contain no witness data.
 
 #### Where more time can come from
 

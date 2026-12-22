@@ -1,0 +1,30 @@
+21:30:10 up workers 4; load { 35.56 52.64 54.05 }
+    up w4: wall 175.42 s, 7.31 s/segment, verified false, segments_total 407
+    peak RSS 116.2 GB
+21:33:07 hz workers 1; load { 42.08 47.12 51.35 }
+    hz w1: wall 40.38 s, 1.68 s/segment, verified false, segments_total 740
+    peak RSS 12.5 GB
+21:33:47 hz workers 2; load { 37.19 45.20 50.45 }
+    hz w2: wall 29.37 s, 1.22 s/segment, verified false, segments_total 740
+    peak RSS 17.7 GB
+21:34:17 hz workers 3; load { 30.83 42.93 49.45 }
+    hz w3: wall 29.17 s, 1.22 s/segment, verified false, segments_total 740
+    peak RSS 22.5 GB
+21:34:47 hz workers 4; load { 35.71 42.84 49.18 }
+    hz w4: wall 28.54 s, 1.19 s/segment, verified false, segments_total 740
+    peak RSS 26.3 GB
+21:35:16 hz workers 4; load { 40.43 43.18 49.08 }
+    hz w4: wall 26.87 s, 1.12 s/segment, verified false, segments_total 740
+    peak RSS 25.2 GB
+21:35:43 hz workers 3; load { 43.24 43.41 48.98 }
+    hz w3: wall 28.57 s, 1.19 s/segment, verified false, segments_total 740
+    peak RSS 21.3 GB
+21:36:12 hz workers 2; load { 38.72 42.00 48.25 }
+    hz w2: wall 30.41 s, 1.27 s/segment, verified false, segments_total 740
+    peak RSS 17.7 GB
+21:36:43 hz workers 1; load { 30.97 39.86 47.27 }
+    hz w1: wall 41.95 s, 1.75 s/segment, verified false, segments_total 740
+    peak RSS 12.5 GB
+21:37:26 up workers 4; load { 24.36 36.87 45.78 }
+    up w4: wall 171.07 s, 7.13 s/segment, verified false, segments_total 407
+    peak RSS 111.8 GB

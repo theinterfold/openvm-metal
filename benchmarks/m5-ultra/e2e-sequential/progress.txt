@@ -1,0 +1,14 @@
+22:06:55 hz start; load { 32.36 42.60 51.17 }
+22:43:09 hz exit 0, wall 2174 s; load { 28.07 26.73 27.06 }
+    22:06:56 OpenVM: proving the application
+    22:34:24 OpenVM: aggregating the application proof
+    22:41:56 OpenVM: generating the EVM proof
+    22:43:09 OpenVM: verified the proof, the application identity, and the journal digest
+    22:43:09          41625337856  maximum resident set size
+22:43:09 up start; load { 28.07 26.73 27.06 }
+00:13:30 up exit 0, wall 5421 s; load { 27.79 31.89 29.66 }
+    22:43:11 OpenVM: proving the application
+    00:01:27 OpenVM: aggregating the application proof
+    00:12:19 OpenVM: generating the EVM proof
+    00:13:30 OpenVM: verified the proof, the application identity, and the journal digest
+    00:13:30          36646993920  maximum resident set size

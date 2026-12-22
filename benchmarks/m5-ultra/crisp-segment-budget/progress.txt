@@ -1,0 +1,18 @@
+00:24:31 budget 8 GiB pass 1; load { 36.40 52.81 43.77 }
+    segments 740, prove 1.48 s, tracegen 0.28 s
+    peak RSS 11.0 GB
+00:24:52 budget 16 GiB pass 1; load { 35.86 51.59 43.54 }
+    segments 349, prove 2.28 s, tracegen 0.46 s
+    peak RSS 15.9 GB
+00:25:21 budget 32 GiB pass 1; load { 29.67 48.47 42.68 }
+    segments 171, prove 3.82 s, tracegen 0.83 s
+    peak RSS 25.2 GB
+00:26:07 budget 32 GiB pass 2; load { 29.00 45.54 41.89 }
+    segments 171, prove 3.96 s, tracegen 0.83 s
+    peak RSS 25.3 GB
+00:26:52 budget 16 GiB pass 2; load { 26.48 42.29 40.89 }
+    segments 349, prove 2.35 s, tracegen 0.45 s
+    peak RSS 15.9 GB
+00:27:22 budget 8 GiB pass 2; load { 26.79 40.86 40.42 }
+    segments 740, prove 1.47 s, tracegen 0.29 s
+    peak RSS 10.9 GB

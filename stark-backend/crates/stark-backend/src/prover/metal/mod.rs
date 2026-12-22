@@ -144,6 +144,9 @@ pub enum FailPoint {
     /// Not a failure: changes one GPU-written fraction of the LogUp GKR input, as a negative
     /// control for `OPENVM_METAL_CHECK=1`.
     GkrInputCorrupt = 9,
+    /// A GKR sumcheck challenge of one, in the third round of a layer (the host cannot derive the
+    /// round polynomial then).
+    GkrXiOne = 10,
 }
 
 /// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.

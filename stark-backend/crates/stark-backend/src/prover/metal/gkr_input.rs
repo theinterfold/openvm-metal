@@ -16,7 +16,7 @@
 
 use std::{any::TypeId, collections::BTreeMap, sync::OnceLock};
 
-use openvm_metal_common::{bytes_of, Arg, MetalContext, MetalError, Pod, PooledBuffer};
+use openvm_metal_common::{bytes_of, Arg, HostView, MetalContext, MetalError, Pod, PooledBuffer};
 use p3_baby_bear::BabyBear;
 use p3_field::{extension::BinomialExtensionField, ExtensionField, Field};
 use p3_maybe_rayon::prelude::*;
@@ -256,7 +256,9 @@ pub(crate) fn compile<F: Field, EF: ExtensionField<F>>(
     for i in which {
         let interaction = interactions.get(i).ok_or("interaction index")?;
         let msg_len = interaction.message.len();
-        let beta_len = *beta_pows.get(msg_len).ok_or("message longer than beta powers")?;
+        let beta_len = *beta_pows
+            .get(msg_len)
+            .ok_or("message longer than beta powers")?;
         // q = alpha + beta^len (bus + 1) + sum_j beta^j msg_j
         let bus = F::from_u32(interaction.bus_index as u32 + 1);
         let mut q0 = alpha + beta_len * bus;
@@ -276,7 +278,11 @@ pub(crate) fn compile<F: Field, EF: ExtensionField<F>>(
             .iter()
             .find(|(m, _)| *m == ONE_MONO)
             .map_or(F::ZERO, |&(_, c)| c);
-        let numer: Vec<(Mono, F)> = count.iter().copied().filter(|(m, _)| *m != ONE_MONO).collect();
+        let numer: Vec<(Mono, F)> = count
+            .iter()
+            .copied()
+            .filter(|(m, _)| *m != ONE_MONO)
+            .collect();
         total_terms += numer.len() + denom.len();
         if total_terms > MAX_TRACE_TERMS {
             return Err("too many terms in the trace");
@@ -310,8 +316,14 @@ pub(crate) fn eval_row<F: Field, EF: ExtensionField<F>>(
     program
         .iter()
         .map(|int| {
-            let p = int.numer.iter().fold(int.p0, |acc, &(m, c)| acc + c * mono(m));
-            let q = int.denom.iter().fold(int.q0, |acc, &(m, c)| acc + c * mono(m));
+            let p = int
+                .numer
+                .iter()
+                .fold(int.p0, |acc, &(m, c)| acc + c * mono(m));
+            let q = int
+                .denom
+                .iter()
+                .fold(int.q0, |acc, &(m, c)| acc + c * mono(m));
             (p, q)
         })
         .collect()
@@ -379,7 +391,10 @@ fn supported(ctx: &MetalContext) -> bool {
         let group = ctx.max_group_size("logup_input");
         let ok = group >= GROUP[0] * GROUP[1];
         if !ok {
-            tracing::warn!(group, "openvm-metal: GKR input kernel needs 256-thread groups");
+            tracing::warn!(
+                group,
+                "openvm-metal: GKR input kernel needs 256-thread groups"
+            );
         }
         ok
     })
@@ -392,80 +407,146 @@ fn upload(ctx: &'static MetalContext, words: &[u32]) -> Result<PooledBuffer, Met
     Ok(buf)
 }
 
-/// Writes every fraction of one trace with one command buffer. Only this trace's view is alive,
-/// so a staging copy of an unaligned trace is the only extra memory. The tables address only this
-/// trace's slices.
-fn run_trace<F: Field>(
+/// Bytes of staging copies (traces that are not page-aligned) one command buffer may hold.
+const STAGING_LIMIT: usize = 4 << 30;
+
+/// One trace's GPU work: its view of the main trace (a staging copy if it is not page-aligned)
+/// and the tables of its interactions, alive until the command buffer using them has run.
+struct TraceJob<'a> {
+    t: usize,
+    view: HostView<'a>,
+    ints: PooledBuffer,
+    numer: PooledBuffer,
+    denom: PooledBuffer,
+    prm: LogupParams,
+    /// Threadgroups of the dispatch: trace rows and interactions.
+    groups: [usize; 2],
+    /// Fractions the trace writes.
+    fractions: usize,
+}
+
+fn stage_trace<'a, F: Field>(
     ctx: &'static MetalContext,
-    dst: &PooledBuffer,
-    trace: &LogupTrace<'_, F>,
+    t: usize,
+    trace: &LogupTrace<'a, F>,
     tables: &Tables,
     count: usize,
-) -> Result<(), MetalError> {
+    fractions: usize,
+) -> Result<TraceJob<'a>, MetalError> {
     // SAFETY: F is BabyBear (checked by the caller), a repr(transparent) u32.
-    let words =
+    let words: &'a [u32] =
         unsafe { std::slice::from_raw_parts(trace.main.as_ptr().cast::<u32>(), trace.main.len()) };
-    let view = ctx.buffer_view(words)?;
-    let ints = upload(ctx, &tables.ints)?;
-    let numer = upload(ctx, &tables.numer)?;
-    let denom = upload(ctx, &tables.denom)?;
-    let prm = LogupParams {
-        height: trace.height as u32,
-        width: trace.width as u32,
-        count: count as u32,
-    };
+    Ok(TraceJob {
+        t,
+        view: ctx.buffer_view(words)?,
+        ints: upload(ctx, &tables.ints)?,
+        numer: upload(ctx, &tables.numer)?,
+        denom: upload(ctx, &tables.denom)?,
+        prm: LogupParams {
+            height: trace.height as u32,
+            width: trace.width as u32,
+            count: count as u32,
+        },
+        groups: [trace.height.div_ceil(GROUP[0]), count.div_ceil(GROUP[1])],
+        fractions,
+    })
+}
+
+/// Writes the fractions of every staged trace, and the padding if `pad` is given, with one
+/// command buffer. The tables address only each trace's own slices.
+fn run_jobs(
+    ctx: &MetalContext,
+    dst: &PooledBuffer,
+    jobs: &[TraceJob<'_>],
+    pad: Option<(&PadParams, usize)>,
+) -> Result<(), MetalError> {
     let gpu = ctx.run(|batch| {
-        // SAFETY: each thread (row r < height, interaction i < count) reads row r of the view
-        // (height * width words, every column index below width), entry i of `ints` and its own
-        // terms, and writes fraction `dst_i + r` of `dst`. The caller checked that these
-        // fractions are this trace's slices, inside the input. The view is only read.
-        unsafe {
-            batch.dispatch_tiles(
-                "logup_input",
-                &[
-                    Arg::Buf(&view, 0),
-                    Arg::Buf(dst, 0),
-                    Arg::Buf(&ints, 0),
-                    Arg::Buf(&numer, 0),
-                    Arg::Buf(&denom, 0),
-                    Arg::Bytes(bytes_of(&prm)),
-                ],
-                [trace.height.div_ceil(GROUP[0]), count.div_ceil(GROUP[1])],
-                GROUP,
-                0,
-            )
-        };
+        for job in jobs {
+            // SAFETY: each thread (row r < height, interaction i < count) reads row r of the view
+            // (height * width words, every column index below width), entry i of `ints` and its
+            // own terms, and writes fraction `dst_i + r` of `dst`. The caller checked that these
+            // fractions are this trace's slices, inside the input. The view is only read.
+            unsafe {
+                batch.dispatch_tiles(
+                    "logup_input",
+                    &[
+                        Arg::Buf(&job.view, 0),
+                        Arg::Buf(dst, 0),
+                        Arg::Buf(&job.ints, 0),
+                        Arg::Buf(&job.numer, 0),
+                        Arg::Buf(&job.denom, 0),
+                        Arg::Bytes(bytes_of(&job.prm)),
+                    ],
+                    job.groups,
+                    GROUP,
+                    0,
+                )
+            };
+        }
+        if let Some((prm, count)) = pad {
+            // SAFETY: fractions [start, start + count) lie inside the input (checked by the
+            // caller) and no trace writes them.
+            unsafe {
+                batch.dispatch(
+                    "logup_pad",
+                    &[Arg::Buf(dst, 0), Arg::Bytes(bytes_of(prm))],
+                    count,
+                )
+            };
+        }
     })?;
     debug!(
         gpu_ms = gpu * 1e3,
-        rows = trace.height,
-        width = trace.width,
-        interactions = count,
-        staged = view.is_copy(),
-        "gkr_input_metal_trace"
+        traces = jobs.len(),
+        staged = jobs.iter().filter(|job| job.view.is_copy()).count(),
+        "gkr_input_metal_traces"
     );
-    // After the GPU wrote: a failure here must make the CPU rewrite every slice of the trace.
-    injected_failure(FailPoint::GkrInputTrace)
+    Ok(())
 }
 
-fn run_pad<EF: 'static>(
+/// Runs the staged traces (and the padding) and empties `jobs`. Each trace is marked in `on_gpu`
+/// and counted in `written` only if its part succeeded; a failure (also one injected after the
+/// GPU wrote) is counted per part, and the caller's CPU code rewrites that part. Returns whether
+/// the padding was written.
+fn flush(
     ctx: &MetalContext,
     dst: &PooledBuffer,
-    start: usize,
-    count: usize,
-    alpha: EF,
-) -> Result<(), MetalError> {
-    let prm = PadParams {
-        alpha: ef_words(alpha),
-        start: start as u32,
-        count: count as u32,
-        _pad: [0; 2],
-    };
-    // SAFETY: fractions [start, start + count) lie inside the input (checked by the caller).
-    ctx.run(|batch| unsafe {
-        batch.dispatch("logup_pad", &[Arg::Buf(dst, 0), Arg::Bytes(bytes_of(&prm))], count)
-    })?;
-    injected_failure(FailPoint::GkrInputTrace)
+    jobs: &mut Vec<TraceJob<'_>>,
+    pad: Option<(&PadParams, usize)>,
+    on_gpu: &mut [bool],
+    written: &mut usize,
+) -> bool {
+    if jobs.is_empty() && pad.is_none() {
+        return false;
+    }
+    if let Err(e) = run_jobs(ctx, dst, jobs, pad) {
+        for _ in jobs.drain(..) {
+            fallback(Path::GkrInput, "GKR input trace", &e);
+        }
+        if pad.is_some() {
+            fallback(Path::GkrInput, "GKR input padding", &e);
+        }
+        return false;
+    }
+    for job in jobs.drain(..) {
+        // After the GPU wrote: a failure here must make the CPU rewrite every slice of the trace.
+        match injected_failure(FailPoint::GkrInputTrace) {
+            Ok(()) => {
+                on_gpu[job.t] = true;
+                *written += job.fractions;
+                GKR_INPUT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => fallback(Path::GkrInput, "GKR input trace", &e),
+        }
+    }
+    pad.is_some()
+        && match injected_failure(FailPoint::GkrInputTrace) {
+            Ok(()) => true,
+            Err(e) => {
+                fallback(Path::GkrInput, "GKR input padding", &e);
+                false
+            }
+        }
 }
 
 /// Why a trace runs on the CPU, or `Ok` with its compiled interactions.
@@ -514,8 +595,7 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
     alpha: EF,
     cpu_rows: &(dyn Fn(usize) -> Vec<Vec<(F, EF)>> + Sync),
 ) -> Option<GkrInputEvals<EF>> {
-    if TypeId::of::<F>() != TypeId::of::<BabyBear>() || TypeId::of::<EF>() != TypeId::of::<Ef4>()
-    {
+    if TypeId::of::<F>() != TypeId::of::<BabyBear>() || TypeId::of::<EF>() != TypeId::of::<Ef4>() {
         return None;
     }
     let ctx = openvm_metal_common::context()?;
@@ -544,7 +624,9 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
             return None;
         }
         if seen[t].get(i).copied().unwrap_or(false) {
-            tracing::warn!("openvm-metal: repeated interaction in the GKR input layout, using the CPU");
+            tracing::warn!(
+                "openvm-metal: repeated interaction in the GKR input layout, using the CPU"
+            );
             return None;
         }
         let slice_len = s.len(l_skip);
@@ -577,21 +659,38 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
         }
     };
 
-    // Eligible traces on the GPU, one command buffer each.
+    // Eligible traces on the GPU. They share one command buffer with the padding, cut only when
+    // the staging copies of unaligned traces reach STAGING_LIMIT.
     let mut on_gpu = vec![false; traces.len()];
     let mut written = 0usize;
+    let pad = len - end;
+    let pad_prm = PadParams {
+        alpha: ef_words(alpha),
+        start: end as u32,
+        count: pad as u32,
+        _pad: [0; 2],
+    };
+    let mut jobs = Vec::new();
+    let mut staged = 0usize;
     for (t, trace) in traces.iter().enumerate() {
         if slices[t].is_empty() {
             continue;
         }
-        let program =
-            match gpu_program(ctx, trace, &slices[t], l_skip, input_bytes, beta_pows, alpha) {
-                Ok(program) => program,
-                Err(reason) => {
-                    debug!(trace = t, reason, "gkr_input_metal: trace on the CPU");
-                    continue;
-                }
-            };
+        let program = match gpu_program(
+            ctx,
+            trace,
+            &slices[t],
+            l_skip,
+            input_bytes,
+            beta_pows,
+            alpha,
+        ) {
+            Ok(program) => program,
+            Err(reason) => {
+                debug!(trace = t, reason, "gkr_input_metal: trace on the CPU");
+                continue;
+            }
+        };
         let mut dst = vec![usize::MAX; trace.dag.interactions.len()];
         for &(i, s) in &slices[t] {
             dst[i] = s.row_idx;
@@ -599,26 +698,37 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
         let Some(tables) = tables(&program, &dst) else {
             continue;
         };
-        match run_trace(ctx, &buf, trace, &tables, program.len()) {
-            Ok(()) => {
-                on_gpu[t] = true;
-                written += trace.height * slices[t].len();
-                GKR_INPUT_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match stage_trace(
+            ctx,
+            t,
+            trace,
+            &tables,
+            program.len(),
+            trace.height * slices[t].len(),
+        ) {
+            Ok(job) => {
+                if job.view.is_copy() {
+                    staged += trace.main.len() * 4;
+                }
+                jobs.push(job);
             }
             Err(e) => fallback(Path::GkrInput, "GKR input trace", &e),
+        }
+        if staged >= STAGING_LIMIT {
+            flush(ctx, &buf, &mut jobs, None, &mut on_gpu, &mut written);
+            staged = 0;
         }
     }
 
     // Padding: (0, alpha).
-    let pad = len - end;
-    let pad_on_gpu = pad >= ctx.min_gpu_len
-        && match run_pad(ctx, &buf, end, pad, alpha) {
-            Ok(()) => true,
-            Err(e) => {
-                fallback(Path::GkrInput, "GKR input padding", &e);
-                false
-            }
-        };
+    let pad_on_gpu = flush(
+        ctx,
+        &buf,
+        &mut jobs,
+        (pad >= ctx.min_gpu_len).then_some((&pad_prm, pad)),
+        &mut on_gpu,
+        &mut written,
+    );
 
     // SAFETY: the GPU work finished; `buf` holds `len` fractions of plain u32 words (EF is Ef4)
     // and only this function uses it.
@@ -649,21 +759,22 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
     let rows: Vec<_> = cpu_traces.par_iter().map(|&t| (t, cpu_rows(t))).collect();
     for (t, rows) in rows {
         let height = traces[t].height;
-        assert_eq!(rows.len(), height, "openvm-metal: CPU interaction rows of trace {t}");
+        assert_eq!(
+            rows.len(),
+            height,
+            "openvm-metal: CPU interaction rows of trace {t}"
+        );
         for &(i, s) in &slices[t] {
             let slice_len = s.len(l_skip);
             let norm_factor = F::from_usize(slice_len / height).inverse();
             fracs[s.row_idx..s.row_idx + slice_len]
                 .chunks_exact_mut(height)
                 .for_each(|chunk| {
-                    chunk
-                        .par_iter_mut()
-                        .zip(&rows)
-                        .for_each(|(frac, row)| {
-                            let (mut numer, denom) = row[i];
-                            numer *= norm_factor;
-                            *frac = Frac::new(numer.into(), denom + alpha);
-                        })
+                    chunk.par_iter_mut().zip(&rows).for_each(|(frac, row)| {
+                        let (mut numer, denom) = row[i];
+                        numer *= norm_factor;
+                        *frac = Frac::new(numer.into(), denom + alpha);
+                    })
                 });
             written += slice_len;
         }
@@ -677,7 +788,11 @@ pub(super) fn logup_gkr_input<F: Field, EF: ExtensionField<F>>(
         "gkr_input_metal"
     );
     if written != len {
-        tracing::warn!(written, len, "openvm-metal: GKR input not fully written, using the CPU");
+        tracing::warn!(
+            written,
+            len,
+            "openvm-metal: GKR input not fully written, using the CPU"
+        );
         return None;
     }
     Some(GkrInputEvals::from_pooled(buf, len))

@@ -563,6 +563,7 @@ dependencies = [
  "openvm-stark-backend",
  "openvm-stark-sdk",
  "rand",
+ "tracing",
  "tracing-subscriber",
 ]
 

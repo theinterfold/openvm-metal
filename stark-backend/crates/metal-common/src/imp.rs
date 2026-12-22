@@ -34,9 +34,8 @@ const SHADERS: &[&str] = &[
 const KERNELS: &[&str] = &[
     "ef_mul_test",
     "gkr_tree_level",
-    "gkr_eq_step",
-    "gkr_round_partials",
-    "gkr_fold",
+    "gkr_round0",
+    "gkr_fold_round",
     "p2_permute_test",
     "p2_hash_rows",
     "p2_compress_layer",

@@ -40,6 +40,7 @@ fn metal_failures_fall_back_to_the_cpu() {
         FailPoint::GkrInput,
         FailPoint::GkrSetup,
         FailPoint::GkrMidway,
+        FailPoint::GkrXiOne,
         FailPoint::None,
     ] {
         set_fail_point(point);

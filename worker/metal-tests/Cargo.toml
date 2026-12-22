@@ -22,6 +22,7 @@ openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", ta
 rand = "0.9"
 # The bench prints the GPU timings the prover logs.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing = "0.1"
 
 [patch."https://github.com/openvm-org/stark-backend.git"]
 openvm-stark-backend = { path = "../../stark-backend/crates/stark-backend" }

@@ -3702,6 +3702,7 @@ dependencies = [
  "openvm-circuit",
  "openvm-continuations",
  "openvm-cuda-common",
+ "openvm-metal-tracegen",
  "openvm-sdk",
  "openvm-sdk-config",
  "openvm-stark-backend",
@@ -3710,6 +3711,33 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
+name = "openvm-metal-tracegen"
+version = "0.1.0"
+dependencies = [
+ "openvm-algebra-circuit",
+ "openvm-bigint-circuit",
+ "openvm-circuit",
+ "openvm-circuit-primitives",
+ "openvm-cpu-backend",
+ "openvm-deferral-circuit",
+ "openvm-ecc-circuit",
+ "openvm-instructions",
+ "openvm-keccak256-circuit",
+ "openvm-metal-common",
+ "openvm-pairing-circuit",
+ "openvm-rv32im-circuit",
+ "openvm-rv32im-transpiler",
+ "openvm-sdk-config",
+ "openvm-sha2-circuit",
+ "openvm-stark-backend",
+ "openvm-stark-sdk",
+ "openvm-transpiler",
+ "rayon",
+ "tracing",
 ]
 
 [[package]]

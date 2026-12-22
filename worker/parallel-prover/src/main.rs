@@ -16,26 +16,36 @@
 //!
 //! This copy of the Interfold OpenVM worker (`crates/program/openvm-prover`) builds against this
 //! repository's Metal backend and changes only `prove`'s scheduling: `PROVE_WORKERS` threads
-//! (default 4) prove segments and leaf aggregation proofs (see `parallel.rs`). The checks are the
-//! same.
+//! (default 4) trace and prove segments and run every aggregation node as soon as its children are
+//! done (see `parallel.rs` and `sched.rs`), `PROVE_PENDING` bounds the queued segments (default
+//! `PROVE_WORKERS`), `PROVE_PROOFS` how many segment proofs run at once (default 1, traces are
+//! still built side by side), the Halo2 key and parameters load in the background from the start, and the
+//! root proving key is cached next to the aggregation key (or at `OPENVM_ROOT_PK`, see
+//! `rootkey.rs`). The checks are the same.
 
+mod background;
 mod parallel;
+mod rootkey;
+mod sched;
+mod stages;
 
+use background::Background;
 use eyre::{ensure, Result};
 use openvm_circuit::arch::instructions::exe::VmExe;
 use openvm_sdk::{
-    config::AggregationSystemParams,
+    config::{AggregationSystemParams, AggregationTreeConfig},
     fs::{
         read_halo2_pk_from_file, read_object_from_file, write_object_to_file,
         EVM_VERIFIER_ARTIFACT_FILENAME,
     },
     halo2_params::CacheHalo2ParamsReader,
-    keygen::{AggProvingKey, AppProvingKey},
-    prover::Halo2Prover,
+    keygen::{AggProvingKey, AppProvingKey, RootProvingKey},
+    prover::{Halo2Prover, RootProver},
     types::{AppExecutionCommit, EvmHalo2Verifier, EvmProof},
     Sdk, StdIn, F, OPENVM_VERSION,
 };
 use openvm_sdk_config::SdkVmConfig;
+use openvm_verify_stark_host::vk::VerificationBaseline;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,6 +53,9 @@ use std::{
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
 };
+
+/// Tries of the root prover's trace generation, as `EvmProver::prove_root_from_vm_stark_proof`.
+const MAX_ROOT_TRACEGEN_RETRIES: usize = 8;
 
 /// The largest single item the guest reads. Matches `e3_openvm_types::MAX_ITEM_BYTES`.
 const MAX_ITEM_BYTES: u64 = 512 * 1024 * 1024 - 16;
@@ -115,7 +128,16 @@ fn verifier(config: &Config) -> Result<EvmHalo2Verifier> {
     })
 }
 
-fn sdk(config: &Config) -> Result<(Sdk, VmExe<F>)> {
+/// The loaded keys and executable, and the baseline `Sdk::verify_proof` checks an aggregated proof
+/// against.
+struct Loaded {
+    sdk: Sdk,
+    exe: VmExe<F>,
+    baseline: VerificationBaseline,
+}
+
+/// Loads the keys and checks them against each other and the configured identity.
+fn sdk(config: &Config) -> Result<Loaded> {
     let mut app_pk: AppProvingKey<SdkVmConfig> = read_object_from_file(&config.app_pk)?;
     std::sync::Arc::get_mut(&mut app_pk.app_vm_pk)
         .unwrap()
@@ -152,7 +174,37 @@ fn sdk(config: &Config) -> Result<(Sdk, VmExe<F>)> {
         expected == config.app_commit,
         "The executable or VM commitment differs from the configured identity"
     );
-    Ok((sdk, exe))
+    Ok(Loaded { sdk, exe, baseline })
+}
+
+/// Where the root proving key is cached and what it must match: the application and aggregation
+/// keys (by content), the segment memory limit baked into the application key, the root
+/// parameters and the tree shape the dummy proof is built with.
+struct RootCache {
+    path: PathBuf,
+    tag: String,
+}
+
+impl RootCache {
+    fn new(config: &Config) -> Result<Self> {
+        let params =
+            serde_json::to_vec(&openvm_stark_sdk::config::root_params_with_100_bits_security())?;
+        let tree = AggregationTreeConfig::default();
+        let tag = rootkey::tag(
+            &[&config.app_pk, &config.aggregation_pk],
+            &[
+                OPENVM_VERSION.as_bytes(),
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                &params,
+                format!("{tree:?}").as_bytes(),
+                &config.segment_memory_bytes.to_le_bytes(),
+            ],
+        )?;
+        Ok(Self {
+            path: rootkey::cache_path(&config.aggregation_pk),
+            tag,
+        })
+    }
 }
 
 fn verify(proof: &EvmProof, config: &Config, journal: &[u8]) -> Result<()> {
@@ -329,7 +381,149 @@ fn write_config(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Proves the guest over the input file and returns the EVM proof.
+///
+/// Slow loads run while the application is proved: the Halo2 key and parameters always, the root
+/// proving key when it is not cached. A failure in either stops the run at the next segment.
+fn prove(config: &Config, input_path: &Path) -> Result<EvmProof> {
+    let mut halo2 = {
+        let pk = config.halo2_pk.clone();
+        let params = config.halo2_params_dir.clone();
+        Background::spawn("Halo2 key load", move || {
+            let stage = stages::Stage::begin("halo2 load");
+            let prover = Halo2Prover::new(
+                &CacheHalo2ParamsReader::new(&params),
+                read_halo2_pk_from_file(&pk)?,
+            );
+            stage.end("proving key and KZG parameters");
+            Ok(prover)
+        })
+    };
+    let input = read_items(fs::File::open(input_path)?)?;
+
+    let stage = stages::Stage::begin("root key lookup");
+    let cache = RootCache::new(config)?;
+    let cached = match rootkey::load::<RootProvingKey>(&cache.path, &cache.tag) {
+        Ok(key) => Some(key),
+        Err(reason) => {
+            stages::line(format_args!(
+                "root proving key at {}: {reason}",
+                cache.path.display()
+            ));
+            None
+        }
+    };
+    let hit = cached.is_some();
+    stage.end(if hit { "cache hit" } else { "cache miss" });
+
+    let stage = stages::Stage::begin("keys and identity");
+    let Loaded { sdk, exe, baseline } = sdk(config)?;
+    stage.end("");
+    // The SDK holds `Rc`s, so the thread that derives the root key builds its own from the same
+    // keys. The result is a plain key, which seeds the root prover below either way.
+    let mut root = match cached {
+        Some(key) => Background::spawn("root proving key", move || Ok(key)),
+        None => {
+            let app_pk = sdk.app_pk().clone();
+            let agg_pk = sdk.agg_pk();
+            Background::spawn("root proving key", move || {
+                let stage = stages::Stage::begin("root key");
+                let key = Sdk::builder()
+                    .app_pk(app_pk)
+                    .agg_pk(agg_pk)
+                    .build()?
+                    .root_pk();
+                stage.end("derived");
+                match rootkey::store(&cache.path, &cache.tag, &key) {
+                    Ok(()) => stages::line(format_args!(
+                        "root proving key saved to {}",
+                        cache.path.display()
+                    )),
+                    Err(e) => stages::line(format_args!(
+                        "root proving key not saved to {}: {e:#}",
+                        cache.path.display()
+                    )),
+                }
+                Ok(key)
+            })
+        }
+    };
+
+    // Benchmark variant: PROVE_WORKERS workers (default 4) and PROVE_PENDING queued segments.
+    let workers = env_usize("PROVE_WORKERS", 4).max(1);
+    let settings = parallel::Settings {
+        workers,
+        pending: env_usize("PROVE_PENDING", workers).max(1),
+        proofs: env_usize("PROVE_PROOFS", 1).max(1),
+    };
+    eprintln!("OpenVM: proving the application");
+    let (stark_proof, mut metadata) = parallel::prove_aggregated(
+        &sdk.app_pk().app_vm_pk,
+        &sdk.agg_prover(),
+        exe,
+        input,
+        settings,
+        || {
+            halo2.check()?;
+            root.check()
+        },
+    )?;
+    let stage = stages::Stage::begin("verify aggregated proof");
+    Sdk::verify_proof(sdk.agg_vk().as_ref().clone(), baseline, &stark_proof)?;
+    stage.end("");
+
+    let stage = stages::Stage::begin("root key wait");
+    let root_key = root.wait()?;
+    stage.end(if hit {
+        "cached"
+    } else {
+        "waited for the background derivation"
+    });
+    let stage = stages::Stage::begin("root proof");
+    // As `Sdk::root_prover` builds it, from the key instead of deriving one.
+    let aggregation = sdk.agg_prover();
+    let system = &sdk.app_pk().app_vm_pk.vm_config.system.config;
+    let root_prover = RootProver::from_pk(
+        aggregation.internal_recursive_prover.get_vk(),
+        aggregation
+            .internal_recursive_prover
+            .get_self_vk_pcs_data()
+            .ok_or_else(|| eyre::eyre!("The internal-recursive prover has no key commitment"))?
+            .commitment
+            .into(),
+        root_key.root_pk,
+        system.memory_config.memory_dimensions(),
+        system.num_public_values,
+        None,
+        Some(root_key.trace_heights),
+    );
+    let engine = root_prover.create_engine();
+    let root_proof =
+        root_prover.prove(stark_proof, &engine, MAX_ROOT_TRACEGEN_RETRIES, |proof| {
+            aggregation.wrap_proof(proof, &mut metadata)
+        })?;
+    stage.end("");
+
+    eprintln!("OpenVM: generating the EVM proof");
+    let stage = stages::Stage::begin("halo2 load wait");
+    let halo2_prover = halo2.wait()?;
+    stage.end("waited for the background load");
+    let stage = stages::Stage::begin("halo2 proof");
+    let proof = halo2_prover.prove_for_evm(&root_proof)?;
+    stage.end("outer proof and wrapper");
+    Ok(proof)
+}
+
 fn main() -> Result<()> {
+    stages::start_clock();
+    stages::time_halo2_spans();
     let mut args = std::env::args_os().skip(1);
     let action = args.next().ok_or_else(|| {
         eyre::eyre!("Expected prepare, write-config, probe, check, execute, prove, or verify")
@@ -378,8 +572,8 @@ fn main() -> Result<()> {
     if action == "check" {
         ensure!(args.next().is_none(), "Unexpected arguments");
         sdk(&config)?;
-        // Load the Halo2 key and both KZG parameter files now. `prove` reads them only after the
-        // application proof and aggregation, which can take hours.
+        // Load the Halo2 key and both KZG parameter files now, so a missing or damaged file fails
+        // before a service accepts work.
         Halo2Prover::new(
             &CacheHalo2ParamsReader::new(&config.halo2_params_dir),
             read_halo2_pk_from_file(&config.halo2_pk)?,
@@ -407,33 +601,7 @@ fn main() -> Result<()> {
     let proof: EvmProof = if action == "verify" {
         serde_json::from_slice(&read_limited(&paths[0], 256 * 1024)?)?
     } else {
-        let input = read_items(fs::File::open(&paths[0])?)?;
-        let (sdk, exe) = sdk(&config)?;
-        // Benchmark variant: PROVE_WORKERS segment/leaf workers (default 4).
-        let workers: usize = std::env::var("PROVE_WORKERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
-        eprintln!("OpenVM: proving the application");
-        let app_proof =
-            parallel::prove_app_parallel(&sdk.app_pk().app_vm_pk, exe.clone(), input, workers)?;
-        eprintln!("OpenVM: aggregating the application proof");
-        let (stark_proof, mut metadata) =
-            parallel::prove_vm_parallel_leaves(&sdk.agg_prover(), app_proof, workers)?;
-        let baseline = sdk.prover(exe.clone())?.generate_baseline();
-        Sdk::verify_proof(sdk.agg_vk().as_ref().clone(), baseline, &stark_proof)?;
-        let root_proof = sdk
-            .evm_prover_without_halo2(exe)?
-            .prove_root_from_vm_stark_proof(stark_proof, &mut metadata)?;
-        eprintln!("OpenVM: generating the EVM proof");
-        let halo2 = Sdk::builder()
-            .app_pk(sdk.app_pk().clone())
-            .agg_pk(sdk.agg_pk())
-            .root_pk(sdk.root_pk())
-            .halo2_params_dir(&config.halo2_params_dir)
-            .halo2_pk(read_halo2_pk_from_file(&config.halo2_pk)?)
-            .build()?;
-        halo2.halo2_prover().prove_for_evm(&root_proof)?
+        prove(&config, &paths[0])?
     };
     verify(&proof, &config, &journal)?;
     let mut file = fs::OpenOptions::new()

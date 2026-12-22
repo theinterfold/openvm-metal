@@ -3,6 +3,8 @@
 //! `RUST_LOG=openvm_metal_common=debug`.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::time::Instant;
 
 use openvm_stark_backend::prover::metal::{merkle_layers, poseidon2_permute, GpuHasher};
@@ -12,10 +14,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 #[test]
 #[ignore = "bench"]
 fn poseidon2_bench() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "openvm_metal_common=debug".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .init();
+    common::log_to_terminal("openvm_metal_common=debug");
     let runs: usize = std::env::var("BENCH_RUNS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -48,7 +47,7 @@ fn poseidon2_bench() {
         for _ in 0..runs {
             let t = Instant::now();
             let layers = merkle_layers::<BabyBear, [BabyBear; 8]>(
-                GpuHasher::BabyBear,
+                GpuHasher::baby_bear(),
                 &vals,
                 width,
                 height,

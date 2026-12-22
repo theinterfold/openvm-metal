@@ -20,6 +20,41 @@ pub fn setup() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
+/// Logs to the terminal with `RUST_LOG`, or `default` without it. Several benches of one binary may
+/// call it: the first call wins.
+pub fn log_to_terminal(default: &str) {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| default.into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .try_init();
+}
+
+/// Random traces that stack into exactly `width` columns of `2^log_h` rows (`width` a multiple of
+/// 4): each is twice as wide and half as high as the one before, down to `2^l_skip` rows, below which
+/// stacking would pad them.
+pub fn stacking_traces(
+    rng: &mut rand::rngs::StdRng,
+    log_h: usize,
+    width: usize,
+    l_skip: usize,
+) -> Vec<RowMajorMatrix<BabyBear>> {
+    use rand::Rng;
+    assert!(
+        width >= 4 && width.is_multiple_of(4),
+        "a width of 4, 8, 12, ..."
+    );
+    assert!(log_h >= l_skip, "at least 2^{l_skip} rows");
+    (0..width / 4)
+        .map(|k| {
+            let k = k.min(log_h - l_skip);
+            let w = 4usize << k;
+            let values = (0..w << (log_h - k)).map(|_| rng.random()).collect();
+            RowMajorMatrix::new(values, w)
+        })
+        .collect()
+}
+
 /// The CPU backend's tree, written plainly: leaves are sponge hashes of rows; the first
 /// log2(rows_per_query) layers pair digests `query_stride` apart; the rest pair neighbours.
 pub fn reference_layers(
@@ -99,9 +134,8 @@ impl<AB: InteractionBuilder> Air<AB> for LogupAir {
         let local = main.row_slice(0).expect("one row");
         let x: Vec<AB::Expr> = (*local).iter().map(|&v| v.into()).collect();
         let c = |n: u32| AB::Expr::from_u32(n);
-        let count = x[0].clone() * x[1].clone() + x[2].clone()
-            - x[1].clone() * x[0].clone() * c(3)
-            + c(5);
+        let count =
+            x[0].clone() * x[1].clone() + x[2].clone() - x[1].clone() * x[0].clone() * c(3) + c(5);
         let message = vec![
             x[0].clone() + x[1].clone() * c(2),
             x[2].clone() * x[3].clone() - x[3].clone() * x[2].clone() * c(2) + x[5].clone(),
@@ -153,10 +187,9 @@ impl<SC: StarkProtocolConfig> TestFixture<SC> for LogupFixture {
             AirProvingContext::simple_no_pis(ColMajorMatrix::from_row_major(&trace))
         });
         let logup: Vec<_> = logup.collect();
-        let rot = self
-            .self_interaction
-            .iter()
-            .map(|&(width, log_height)| SelfInteractionChip { width, log_height }.generate_proving_ctx::<SC>());
+        let rot = self.self_interaction.iter().map(|&(width, log_height)| {
+            SelfInteractionChip { width, log_height }.generate_proving_ctx::<SC>()
+        });
         ProvingContext {
             per_trace: logup.into_iter().chain(rot).enumerate().collect(),
         }

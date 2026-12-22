@@ -3,6 +3,8 @@
 //! shown (default: the Metal module at debug level); `BENCH_ONLY` picks the cases.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::time::Instant;
 
 use openvm_stark_backend::{
@@ -55,12 +57,7 @@ fn time<T>(what: &str, mut f: impl FnMut() -> Option<T>) {
 #[test]
 #[ignore = "bench"]
 fn ntt_whir_bench() {
-    let filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| "openvm_stark_backend::prover::metal=debug".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    common::log_to_terminal("openvm_stark_backend::prover::metal=debug");
 
     // Trace commits: stacked height 2^24, widths 8 and 9 (leaves: 2^23 x 41), blowup 2.
     for (log_h, width) in [(24, 9), (24, 8), (23, 41), (20, 9)] {
@@ -68,7 +65,7 @@ fn ntt_whir_bench() {
         let evals = base(height * width, log_h as u64);
         time(&format!("rs_commit 2^{log_h} x {width}"), || {
             rs_commit::<BabyBear, [BabyBear; 8]>(
-                Some(GpuHasher::BabyBear),
+                Some(GpuHasher::baby_bear()),
                 &evals,
                 height,
                 width,
@@ -86,7 +83,7 @@ fn ntt_whir_bench() {
             .map(|c| EF::from_basis_coefficients_slice(c).unwrap())
             .collect();
         time(&format!("ef4_codeword 2^{log_n} -> 2^{log_rows}"), || {
-            ef4_codeword::<EF, [BabyBear; 8]>(Some(GpuHasher::BabyBear), &coeffs, log_rows, 16)
+            ef4_codeword::<EF, [BabyBear; 8]>(Some(GpuHasher::baby_bear()), &coeffs, log_rows, 16)
         });
     }
 

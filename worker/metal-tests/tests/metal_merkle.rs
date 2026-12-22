@@ -56,7 +56,7 @@ fn merkle_matches_reference() {
         let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
         let before = openvm_stark_backend::prover::metal::stats().merkle_gpu;
         let gpu = merkle_layers::<BabyBear, common::Digest>(
-            GpuHasher::BabyBear,
+            GpuHasher::baby_bear(),
             &vals,
             width,
             height,

@@ -890,6 +890,7 @@ dependencies = [
  "openvm-metal-common",
  "p3-air",
  "p3-baby-bear",
+ "p3-bn254",
  "p3-challenger",
  "p3-dft",
  "p3-field",

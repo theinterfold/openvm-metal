@@ -8,7 +8,9 @@ mod common;
 
 use openvm_stark_backend::{
     p3_field::{batch_multiplicative_inverse, Field, PrimeCharacteristicRing, TwoAdicField},
-    prover::metal::{stats, zerocheck_fold_ple, ZcMat, ZcTrace},
+    prover::metal::{
+        stats, test_hooks::set_fail_point, zerocheck_fold_ple, FailPoint, ZcMat, ZcTrace,
+    },
     test_utils::{test_system_params_small, MixtureFixture, TestFixture},
     StarkEngine, SystemParams,
 };
@@ -242,7 +244,7 @@ fn a_corrupted_gpu_value_is_seen() {
     let l_skip = 3;
     let height = 1 << 10;
     let values: Vec<F> = (0..height * 5).map(|_| rng.random::<F>()).collect();
-    let trace = ZcTrace {
+    let trace = || ZcTrace {
         mats: vec![ZcMat {
             values: &values,
             width: 5,
@@ -252,15 +254,18 @@ fn a_corrupted_gpu_value_is_seen() {
         program: None,
     };
     let w = weights(l_skip, rng.random());
-    let gpu = zerocheck_fold_ple(l_skip, &[Some(trace)], &w, &[]).expect("Metal is on");
-    let good = gpu.read_row_major(0).unwrap();
-    let block = gpu.block(0).unwrap();
-    // SAFETY: no GPU work is running; this test owns the state and flips one value.
-    unsafe {
-        let p = block.values.as_ptr() as *mut EF;
-        *p += EF::ONE;
-    }
-    assert!(gpu.read_row_major(0).unwrap() != good);
+    let fold = || {
+        zerocheck_fold_ple(l_skip, &[Some(trace())], &w, &[])
+            .expect("Metal is on")
+            .read_row_major(0)
+            .unwrap()
+    };
+    let good = fold();
+    assert!(fold() == good);
+    set_fail_point(FailPoint::ZerocheckCorrupt);
+    let bad = fold();
+    set_fail_point(FailPoint::None);
+    assert!(bad != good);
 }
 
 fn engine(l_skip: usize, log_height: usize, max_degree: usize) -> Engine {
@@ -298,7 +303,6 @@ fn prove_and_verify<Fx: TestFixture<BabyBearPoseidon2Config>>(
 /// A wrong GPU value in a whole proof must make the check panic.
 #[test]
 fn a_corrupted_proof_state_fails_the_check() {
-    use openvm_stark_backend::prover::metal::{test_hooks::set_fail_point, FailPoint};
     switches();
     let _lock = common::setup();
     let e = Engine::new(SystemParams::new_for_testing(16));

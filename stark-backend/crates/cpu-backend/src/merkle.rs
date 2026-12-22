@@ -259,21 +259,9 @@ pub(crate) fn hash_rows_packed_babybear(
     digests
 }
 
-/// Whether two digest slices hold the same values. Digests are plain values without padding.
-fn same_digests<D: Copy>(a: &[D], b: &[D]) -> bool {
-    a.len() == b.len() && {
-        // SAFETY: `D` is a digest of field elements (BabyBear words or BN254 limbs): all bytes
-        // are initialised.
-        let bytes = |s: &[D]| unsafe {
-            std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s))
-        };
-        bytes(a) == bytes(b)
-    }
-}
-
 /// Whether two sets of digest layers hold the same values.
-pub(crate) fn same_layers<D: Copy>(a: &DigestLayers<D>, b: &DigestLayers<D>) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_digests(x, y))
+pub(crate) fn same_layers<D: PartialEq>(a: &DigestLayers<D>, b: &DigestLayers<D>) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
 /// The leaf hashes of `codeword_height` rows of `width` values in `rm_vals` and the digest layers
@@ -342,7 +330,7 @@ where
         let _span = tracing::info_span!("merkle_metal_check").entered();
         let cpu = cpu_digest_layers(hasher, vals, width, height, rows_per_query);
         assert!(
-            cpu.len() == layers.len() && cpu.iter().zip(&layers).all(|(a, b)| same_digests(a, b)),
+            cpu == layers,
             "merkle_metal_check: GPU Merkle layers differ (width {width}, height {height})"
         );
         tracing::info!(width, height, "merkle_metal_check: Metal matches CPU");

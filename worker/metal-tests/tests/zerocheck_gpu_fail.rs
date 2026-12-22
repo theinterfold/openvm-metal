@@ -58,6 +58,8 @@ fn prove_verify<Fx: TestFixture<BabyBearPoseidon2Config>>(
 
 #[test]
 fn zerocheck_failures_leave_valid_proofs() {
+    // The CPU must rebuild its state from the traces, not take the one the check mode keeps.
+    std::env::set_var("OPENVM_METAL_CHECK", "0");
     std::env::set_var("OPENVM_METAL_ZEROCHECK_MIN_ROWS", "1");
     // No early hand-off: every round, and the last one, is on the GPU.
     std::env::set_var("OPENVM_METAL_ZEROCHECK_HANDOFF_LOG", "0");

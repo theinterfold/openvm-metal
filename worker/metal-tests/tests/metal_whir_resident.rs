@@ -136,3 +136,37 @@ fn resident_f_is_bound_without_a_copy() {
     let words = unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u32>(), f.len() * 4) };
     assert!(!ctx.buffer_view(words).unwrap().is_copy());
 }
+
+/// A fold or a moments update that fails after the GPU wrote leaves the round's sums as they were.
+#[test]
+fn a_failed_step_keeps_the_partial_sums() {
+    std::env::set_var("RAYON_NUM_THREADS", "1");
+    std::env::set_var("OPENVM_METAL_MIN_LEN", "64");
+    let _guard = setup();
+    let mut rng = StdRng::seed_from_u64(10);
+    let (height, width) = (1usize << 12, 3);
+    let values: Vec<BabyBear> = (0..height * width).map(|_| rng.random()).collect();
+    let mu: Vec<EF> = (0..width).map(|_| rng.random()).collect();
+    let u: Vec<EF> = (0..12).map(|_| rng.random()).collect();
+    let mut state = openvm_stark_backend::prover::metal::whir_start::<BabyBear, EF>(
+        &[(&values[..], width)],
+        &mu,
+        &u,
+        4,
+    )
+    .expect("Metal is on");
+    let sums = state.round_evals();
+    let (alpha, z0, gamma): (EF, EF, EF) = (rng.random(), rng.random(), rng.random());
+    let zs: Vec<BabyBear> = (0..5).map(|_| rng.random()).collect();
+
+    set_fail_point(FailPoint::WhirFold);
+    assert!(!state.fold(alpha, true));
+    assert!(state.round_evals() == sums, "after a failed fold");
+    set_fail_point(FailPoint::WhirW);
+    assert!(!state.accumulate(z0, gamma, &zs));
+    assert!(state.round_evals() == sums, "after a failed update");
+    set_fail_point(FailPoint::None);
+
+    assert!(state.accumulate(z0, gamma, &zs));
+    assert!(state.round_evals() != sums);
+}

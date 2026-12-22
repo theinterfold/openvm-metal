@@ -80,8 +80,9 @@ fn metal_failures_fall_back_to_the_cpu() {
     // tree runs on the GPU again.
     let (width, height) = (8, 1 << 10);
     let vals: Vec<BabyBear> = (0..width * height).map(|_| rng.random()).collect();
-    let layers =
-        || merkle_layers::<BabyBear, [BabyBear; 8]>(GpuHasher::BabyBear, &vals, width, height, 4);
+    let layers = || {
+        merkle_layers::<BabyBear, [BabyBear; 8]>(GpuHasher::baby_bear(), &vals, width, height, 4)
+    };
     let good = layers().expect("Metal is on");
     set_fail_point(FailPoint::Merkle);
     let before = stats();
@@ -97,7 +98,7 @@ fn metal_failures_fall_back_to_the_cpu() {
     let evals: Vec<BabyBear> = (0..height * width).map(|_| rng.random()).collect();
     let commit = || {
         rs_commit::<BabyBear, [BabyBear; 8]>(
-            Some(GpuHasher::BabyBear),
+            Some(GpuHasher::baby_bear()),
             &evals,
             height,
             width,

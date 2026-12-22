@@ -8,13 +8,12 @@ mod common;
 
 use std::time::Instant;
 
-use openvm_stark_backend::{p3_matrix::dense::RowMajorMatrix, prover::TraceCommitter, StarkEngine};
+use openvm_stark_backend::{prover::TraceCommitter, StarkEngine, StarkProtocolConfig};
 use openvm_stark_sdk::{
     config::{app_params_with_100_bits_security, baby_bear_poseidon2::*},
     openvm_cpu_backend::CpuDevice,
-    p3_baby_bear::BabyBear,
 };
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, SeedableRng};
 
 fn env(key: &str, default: usize) -> usize {
     std::env::var(key)
@@ -27,27 +26,17 @@ fn env(key: &str, default: usize) -> usize {
 #[ignore = "bench"]
 fn commit_bench() {
     let _guard = common::setup();
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "openvm_metal_common=debug".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    common::log_to_terminal("openvm_metal_common=debug");
     let (log_h, width, reps) = (
         env("PCS_LOG_H", 20),
         env("PCS_WIDTH", 32),
         env("PCS_REPS", 3),
     );
     let mut rng = StdRng::seed_from_u64(1);
-    let traces: Vec<RowMajorMatrix<BabyBear>> = (0..width / 4)
-        .map(|k| {
-            let w = 4usize << k;
-            let values = (0..w << (log_h - k)).map(|_| rng.random()).collect();
-            RowMajorMatrix::new(values, w)
-        })
-        .collect();
-    let refs: Vec<_> = traces.iter().collect();
     let engine: BabyBearPoseidon2CpuEngine =
         StarkEngine::new(app_params_with_100_bits_security(log_h));
+    let traces = common::stacking_traces(&mut rng, log_h, width, engine.config().params().l_skip);
+    let refs: Vec<_> = traces.iter().collect();
     let device = CpuDevice::new(engine.config().clone());
     for rep in 0..reps {
         let start = Instant::now();

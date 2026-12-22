@@ -32,9 +32,19 @@ pub use store::{DigestLayers, PcsStore};
 
 use crate::hasher::{Bn254Poseidon2Params, MerkleHasher};
 
-/// The hash the GPU builds Merkle trees with; it must be the CPU hasher's, bit for bit.
+/// The hash the GPU builds Merkle trees with, bit for bit the CPU hasher's, and `D`, the digest
+/// type its trees hold. A value exists only for a `D` whose memory layout the kernels write, so
+/// the GPU steps can hand out their digests as `D`: [`GpuHasher::baby_bear`] makes `[BabyBear;
+/// 8]`, and [`gpu_hasher`] checks a configuration's digest type.
+#[derive(Debug)]
+pub struct GpuHasher<'a, D> {
+    kind: HashKind<'a>,
+    _digest: std::marker::PhantomData<fn() -> D>,
+}
+
 #[derive(Clone, Copy, Debug)]
-pub enum GpuHasher<'a> {
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+enum HashKind<'a> {
     /// Rows are hashed by the default BabyBear Poseidon2 (width 16) sponge `PaddingFreeSponge<16,
     /// 8, 8>` and nodes by `TruncatedPermutation<2, 8, 16>`; digests are `[BabyBear; 8]`.
     BabyBear,
@@ -44,11 +54,30 @@ pub enum GpuHasher<'a> {
     Bn254(&'a Bn254Poseidon2Params),
 }
 
+impl<D> Clone for GpuHasher<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for GpuHasher<'_, D> {}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl GpuHasher<'static, [p3_baby_bear::BabyBear; 8]> {
+    /// The default BabyBear Poseidon2.
+    pub fn baby_bear() -> Self {
+        Self {
+            kind: HashKind::BabyBear,
+            _digest: std::marker::PhantomData,
+        }
+    }
+}
+
 /// The GPU hash that equals `hasher`, if there is one. BabyBear values with `[BabyBear; 8]`
 /// digests use the default BabyBear Poseidon2; a hasher that declares BN254 Poseidon2 constants
 /// ([`MerkleHasher::bn254_poseidon2`]) uses those unless `OPENVM_METAL_BN254_HASH=0`. `None`: the
 /// CPU hashes (the RS encodings and WHIR codewords can still run on the GPU).
-pub fn gpu_hasher<H: MerkleHasher>(hasher: &H) -> Option<GpuHasher<'_>> {
+pub fn gpu_hasher<H: MerkleHasher>(hasher: &H) -> Option<GpuHasher<'_, H::Digest>> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
         merkle::gpu_hasher(hasher)
@@ -136,6 +165,33 @@ pub(crate) static GRIND_GPU: AtomicU64 = AtomicU64::new(0);
 static GRIND_FALLBACK: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) static ZEROCHECK_ROUND0_GPU: AtomicU64 = AtomicU64::new(0);
+
+impl MetalStats {
+    /// Steps the GPU ran, of every kind.
+    pub fn gpu_steps(&self) -> u64 {
+        self.gkr_gpu
+            + self.gkr_input_gpu
+            + self.merkle_gpu
+            + self.ntt_gpu
+            + self.whir_gpu
+            + self.stacked_gpu
+            + self.zerocheck_gpu
+            + self.grind_gpu
+            + self.zerocheck_round0_gpu
+    }
+
+    /// Steps the CPU ran because Metal failed, of every kind.
+    pub fn fallbacks(&self) -> u64 {
+        self.gkr_fallback
+            + self.gkr_input_fallback
+            + self.merkle_fallback
+            + self.ntt_fallback
+            + self.whir_fallback
+            + self.stacked_fallback
+            + self.zerocheck_fallback
+            + self.grind_fallback
+    }
+}
 
 /// The counters since the process started; all zero without Metal.
 pub fn stats() -> MetalStats {
@@ -409,11 +465,10 @@ pub fn merkle_on_gpu<H: MerkleHasher>(hasher: &H) -> bool {
 }
 
 /// Merkle layers over `height` rows of `width` BabyBear values (row-major `vals`), as the CPU
-/// backend's `build_digest_layers` returns them for the hasher `gpu` names (`D` is its digest
-/// type, see [`GpuHasher`]): the layer after the `rows_per_query` strided compressions first, the
+/// backend's `build_digest_layers` returns them for the hasher `gpu` names: the layer after the `rows_per_query` strided compressions first, the
 /// root layer last. `None`: run the CPU code.
 pub fn merkle_layers<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: GpuHasher<'_>,
+    gpu: GpuHasher<'_, D>,
     vals: &[F],
     width: usize,
     height: usize,
@@ -444,13 +499,13 @@ pub fn ntt_on_gpu<F: 'static, EF: 'static>() -> bool {
 }
 
 /// The trace commit's RS encoding on the GPU, and the Merkle tree of the codeword when `gpu` is
-/// a hash the GPU runs (`D` is its digest type, see [`GpuHasher`]; with `None` the caller hashes):
+/// a hash the GPU runs (with `None` the caller hashes):
 /// `evals` is the column-major `height x width` stacked matrix of PLE evaluations (the input of
 /// `stacked_pcs::rs_code_matrix`). Returns the row-major codeword of height
 /// `height << log_blowup` and the Merkle layers as [`merkle_layers`] returns them.
 /// `None`: run the CPU code. `evals` is only read.
 pub fn rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     evals: &[F],
     height: usize,
     width: usize,
@@ -501,7 +556,7 @@ pub struct StackedCommit<F, D> {
 /// `gpu` is a hash the GPU runs (see [`rs_commit`]). The results stay in pooled buffers. `None`:
 /// run the CPU code. The traces are only read.
 pub fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     traces: &[(&[F], usize)],
     layout: &crate::prover::stacked_pcs::StackedLayout,
     log_blowup: usize,
@@ -523,7 +578,7 @@ pub fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
 /// extension value (4 base values) per row when `gpu` is a hash the GPU runs (see [`rs_commit`]).
 /// `None`: run the CPU code.
 pub fn ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     coeffs: &[EF],
     log_rows: usize,
     rows_per_query: usize,

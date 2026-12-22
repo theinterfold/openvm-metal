@@ -518,7 +518,10 @@ pub struct WhirState<F, EF> {
     cf: usize,
     cm: usize,
     len: usize,
-    partials: PooledBuffer,
+    /// The current round's partial sums are in `partials[cp]`. The GPU writes the next round's into
+    /// the other buffer, so a failed step leaves the current ones.
+    partials: [PooledBuffer; 2],
+    cp: usize,
     /// Groups of the latest partial sums, 0 when there are none for the current state.
     groups: usize,
     _types: std::marker::PhantomData<(F, EF)>,
@@ -611,7 +614,11 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
             cf: 0,
             cm: 0,
             len: height,
-            partials: ctx.pooled(2 * CM_MAX_GROUPS * 16)?,
+            partials: [
+                ctx.pooled(2 * CM_MAX_GROUPS * 16)?,
+                ctx.pooled(2 * CM_MAX_GROUPS * 16)?,
+            ],
+            cp: 0,
             groups: 0,
             _types: std::marker::PhantomData,
         };
@@ -661,7 +668,13 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
                     )
                 };
             }
-            groups = state.encode_partials(batch, &state.f[0], &state.m[0], height / 2);
+            groups = state.encode_partials(
+                batch,
+                &state.f[0],
+                &state.m[0],
+                &state.partials[0],
+                height / 2,
+            );
         })?;
         tracing::debug!(gpu_ms = gpu * 1e3, "whir_state_metal");
         drop(views);
@@ -676,6 +689,7 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
         batch: &mut Batch<'_, 'b>,
         f: &'b MetalBuffer,
         m: &'b MetalBuffer,
+        partials: &'b MetalBuffer,
         half: usize,
     ) -> usize {
         let groups = half.div_ceil(CM_GROUP).min(CM_MAX_GROUPS);
@@ -688,7 +702,7 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
                 &[
                     Arg::Buf(f, 0),
                     Arg::Buf(m, 0),
-                    Arg::Buf(&self.partials, 0),
+                    Arg::Buf(partials, 0),
                     Arg::Bytes(bytes_of(&half)),
                 ],
                 groups,
@@ -728,7 +742,7 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
             "openvm-metal: no partial sums for this state"
         );
         // SAFETY: the GPU work finished; `groups` pairs of ef4 values were written.
-        let sums = unsafe { &self.partials.as_slice::<EF>()[..2 * self.groups] };
+        let sums = unsafe { &self.partials[self.cp].as_slice::<EF>()[..2 * self.groups] };
         let mut s = [EF::ZERO; 2];
         for group in sums.chunks_exact(2) {
             s[0] += group[0];
@@ -749,6 +763,7 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
             Ok(groups) => {
                 self.cf ^= 1;
                 self.cm ^= 1;
+                self.cp ^= 1;
                 self.len = half;
                 self.groups = groups;
                 true
@@ -787,7 +802,13 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
                 )
             };
             if next && half >= 2 {
-                groups = self.encode_partials(batch, &self.f[fs ^ 1], &self.m[ms ^ 1], half / 2);
+                groups = self.encode_partials(
+                    batch,
+                    &self.f[fs ^ 1],
+                    &self.m[ms ^ 1],
+                    &self.partials[self.cp ^ 1],
+                    half / 2,
+                );
             }
         })?;
         tracing::debug!(gpu_ms = gpu * 1e3, half, "whir_fold_metal");
@@ -805,6 +826,7 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
         match self.gpu_accumulate(z0, gamma, zs) {
             Ok(groups) => {
                 self.cm ^= 1;
+                self.cp ^= 1;
                 self.groups = groups;
                 WHIR_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -825,7 +847,13 @@ impl<F: Field + 'static, EF: ExtensionField<F>> WhirState<F, EF> {
         let gpu = self.ctx.run(|batch| {
             // SAFETY: both hold `len` ef4 values and are different buffers.
             unsafe { tables.encode(batch, &self.m[src], &self.m[dst]) };
-            groups = self.encode_partials(batch, &self.f[self.cf], &self.m[dst], self.len / 2);
+            groups = self.encode_partials(
+                batch,
+                &self.f[self.cf],
+                &self.m[dst],
+                &self.partials[self.cp ^ 1],
+                self.len / 2,
+            );
         })?;
         tracing::debug!(gpu_ms = gpu * 1e3, "whir_w_metal");
         injected_failure(FailPoint::WhirW)?;

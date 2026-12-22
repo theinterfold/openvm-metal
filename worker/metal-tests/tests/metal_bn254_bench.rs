@@ -43,11 +43,7 @@ fn params(n_stack: usize) -> SystemParams {
 #[ignore = "bench"]
 fn bn254_proof_bench() {
     let _guard = common::setup();
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "openvm_stark_backend=info".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    common::log_to_terminal("openvm_stark_backend=info");
     let n_stack = env("BN_N_STACK", 18);
     let reps = env("BN_REPS", 2);
     let engine: BabyBearBn254Poseidon2CpuEngine = StarkEngine::new(params(n_stack));
@@ -106,10 +102,7 @@ fn bn254_merkle_bench() {
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     let _guard = common::setup();
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "openvm_metal_common=debug".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .init();
+    common::log_to_terminal("openvm_metal_common=debug");
     let log_h = env("BN_LOG_H", 22);
     let reps = env("BN_REPS", 3);
     let config = BabyBearBn254Poseidon2Config::default_from_params(params(18));

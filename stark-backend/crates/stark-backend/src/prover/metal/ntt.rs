@@ -296,15 +296,15 @@ fn keep(bufs: [PooledBuffer; 2], result: usize) -> PooledBuffer {
 /// The plans for a commit of a column-major `height x width` evaluation matrix: the NTT's, and
 /// the Merkle tree's when `gpu` names a hash to build it with (else the caller hashes the
 /// codeword). `None` when it is not for the GPU.
-pub(super) fn commit_plans(
+pub(super) fn commit_plans<D>(
     ctx: &'static MetalContext,
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     height: usize,
     width: usize,
     l_skip: usize,
     log_blowup: usize,
     rows_per_query: usize,
-) -> Option<(NttPlan, Option<merkle::MerklePlan>)> {
+) -> Option<(NttPlan, Option<merkle::MerklePlan<D>>)> {
     // log_blowup first: it is cast and shifted below. Codewords stop at 2^27 rows anyway.
     if log_blowup > 27
         || width == 0
@@ -336,18 +336,18 @@ pub(super) fn commit_plans(
 }
 
 /// Everything the commit's command buffer reads and writes besides its source.
-pub(super) struct CommitBufs {
+pub(super) struct CommitBufs<D> {
     /// The two pass buffers; the codeword ends up in one of them.
     pub(super) passes: [PooledBuffer; 2],
     /// The Merkle tree's buffers, if the GPU builds the tree.
-    pub(super) tree: Option<merkle::TreeBufs>,
+    pub(super) tree: Option<merkle::TreeBufs<D>>,
 }
 
-impl CommitBufs {
+impl<D: Copy> CommitBufs<D> {
     pub(super) fn new(
         ctx: &'static MetalContext,
         plan: &NttPlan,
-        mplan: Option<&merkle::MerklePlan>,
+        mplan: Option<&merkle::MerklePlan<D>>,
     ) -> Result<Self, MetalError> {
         Ok(Self {
             passes: [ctx.pooled(plan.bytes)?, ctx.pooled(plan.bytes)?],
@@ -367,13 +367,13 @@ impl CommitBufs {
     /// finished.
     ///
     /// # Safety
-    /// `result` is what [`encode_commit`] returned for these buffers, `T` is the type of the
-    /// codeword values (`len` of them), and `D` is the digest type of the tree's hasher.
-    pub(super) unsafe fn finish<T, D: Copy>(self, result: usize, len: usize) -> Committed<T, D> {
+    /// `result` is what [`encode_commit`] returned for these buffers, and `T` is the type of the
+    /// codeword values (`len` of them).
+    pub(super) unsafe fn finish<T>(self, result: usize, len: usize) -> Committed<T, D> {
         let codeword = keep(self.passes, result);
         let layers = self
             .tree
-            .map(|tree| merkle::finish_tree(tree).into_layers::<D>());
+            .map(|tree| merkle::finish_tree(tree).into_layers());
         // SAFETY: the caller's contract: `len` values of `T` that no GPU work writes any more.
         Committed {
             rows: unsafe { PcsStore::from_pooled(codeword, len) },
@@ -385,13 +385,13 @@ impl CommitBufs {
 /// Records the PLE map of the column-major `height x width` matrix `src`, the NTT passes and the
 /// Merkle tree of the codeword. Returns the index of the pass buffer that holds the codeword.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn encode_commit<'b>(
+pub(super) fn encode_commit<'b, D>(
     batch: &mut Batch<'_, 'b>,
     plan: &NttPlan,
     tw: &'b Twiddles,
     ple: &[u32; 1024],
     src: &'b MetalBuffer,
-    bufs: &'b CommitBufs,
+    bufs: &'b CommitBufs<D>,
     height: usize,
     width: usize,
     l_skip: usize,
@@ -448,7 +448,7 @@ pub(super) fn count_commit(tree: bool) {
 /// The RS encoding of the column-major `height x width` evaluation matrix `evals`, and its Merkle
 /// tree when `gpu` is a hash the GPU runs; see [`Committed`].
 pub(super) fn rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     evals: &[F],
     height: usize,
     width: usize,
@@ -489,7 +489,7 @@ pub(super) fn rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
 fn gpu_rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
     ctx: &'static MetalContext,
     plan: &NttPlan,
-    mplan: Option<&merkle::MerklePlan>,
+    mplan: Option<&merkle::MerklePlan<D>>,
     evals: &[F],
     height: usize,
     width: usize,
@@ -529,13 +529,13 @@ fn gpu_rs_commit<F: Copy + Send + Sync + 'static, D: Copy>(
     drop(src);
     bufs.check_tree()?;
     // SAFETY: the GPU work finished; the codeword holds codeword_height * width BabyBear values.
-    Ok(unsafe { bufs.finish::<F, D>(result, codeword_height * width) })
+    Ok(unsafe { bufs.finish::<F>(result, codeword_height * width) })
 }
 
 /// WHIR's `g` codeword of the extension coefficients `coeffs` zero-padded to `2^log_rows`, and its
 /// Merkle tree (one extension value per row) when `gpu` is a hash the GPU runs.
 pub(super) fn ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     coeffs: &[EF],
     log_rows: usize,
     rows_per_query: usize,
@@ -572,7 +572,7 @@ pub(super) fn ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
 fn gpu_ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
     ctx: &'static MetalContext,
     plan: &NttPlan,
-    mplan: Option<&merkle::MerklePlan>,
+    mplan: Option<&merkle::MerklePlan<D>>,
     coeffs: &[EF],
     rows_per_query: usize,
 ) -> Result<Committed<EF, D>, MetalError> {
@@ -598,7 +598,7 @@ fn gpu_ef4_codeword<EF: Copy + Send + Sync + 'static, D: Copy>(
 unsafe fn codeword_from<EF, D: Copy>(
     ctx: &'static MetalContext,
     plan: &NttPlan,
-    mplan: Option<&merkle::MerklePlan>,
+    mplan: Option<&merkle::MerklePlan<D>>,
     src: &MetalBuffer,
     rows_per_query: usize,
 ) -> Result<Committed<EF, D>, MetalError> {
@@ -615,5 +615,5 @@ unsafe fn codeword_from<EF, D: Copy>(
     tracing::debug!(gpu_ms = gpu * 1e3, "whir_codeword_gpu");
     bufs.check_tree()?;
     // SAFETY: the GPU work finished; the codeword is `rows` extension values.
-    Ok(unsafe { bufs.finish::<EF, D>(result, rows) })
+    Ok(unsafe { bufs.finish::<EF>(result, rows) })
 }

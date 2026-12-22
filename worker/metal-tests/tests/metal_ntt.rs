@@ -31,7 +31,7 @@ fn commit(
     rpq: usize,
 ) -> Option<(PcsStore<BabyBear>, DigestLayers<common::Digest>)> {
     rs_commit::<BabyBear, common::Digest>(
-        Some(GpuHasher::BabyBear),
+        Some(GpuHasher::baby_bear()),
         evals,
         height,
         width,
@@ -161,7 +161,7 @@ fn ef4_codeword_matches_naive_dft() {
             .map(|_| EF::from_basis_coefficients_fn(|_| rng.random::<BabyBear>()))
             .collect();
         let (vals, layers) = on_gpu(&what, || {
-            ef4_codeword::<EF, common::Digest>(Some(GpuHasher::BabyBear), &coeffs, log_rows, rpq)
+            ef4_codeword::<EF, common::Digest>(Some(GpuHasher::baby_bear()), &coeffs, log_rows, rpq)
                 .map(|c| (c.rows, c.layers.expect("the GPU built the tree")))
         });
 

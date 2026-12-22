@@ -111,7 +111,7 @@ fn place<'a>(
 /// `None`: not for the GPU, or a Metal failure (counted); the caller stacks and commits on the
 /// CPU. The traces are only read.
 pub(super) fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: Option<GpuHasher<'_>>,
+    gpu: Option<GpuHasher<'_, D>>,
     traces: &[(&[F], usize)],
     layout: &StackedLayout,
     log_blowup: usize,
@@ -158,7 +158,7 @@ pub(super) fn stack_commit<F: Copy + Send + Sync + 'static, D: Copy>(
 fn gpu_stack_commit<F: Copy, D: Copy>(
     ctx: &'static MetalContext,
     plan: &ntt::NttPlan,
-    mplan: Option<&super::merkle::MerklePlan>,
+    mplan: Option<&super::merkle::MerklePlan<D>>,
     placed: &[Placed<'_>],
     used: usize,
     layout: &StackedLayout,
@@ -275,7 +275,7 @@ fn gpu_stack_commit<F: Copy, D: Copy>(
     let Committed {
         rows: codeword,
         layers,
-    } = unsafe { bufs.finish::<F, D>(result, codeword_height * width) };
+    } = unsafe { bufs.finish::<F>(result, codeword_height * width) };
     let matrix = unsafe { PcsStore::from_pooled(matrix, total) };
     Ok(StackedCommit {
         matrix,

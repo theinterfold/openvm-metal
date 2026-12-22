@@ -18,7 +18,7 @@ use {
 /// and provides a `Digest` type for internal nodes.
 pub trait MerkleHasher: 'static + Clone + Send + Sync {
     type F: Field;
-    type Digest: 'static + Copy + Send + Sync;
+    type Digest: 'static + Copy + Send + Sync + PartialEq;
 
     /// Hash a slice of field elements into a digest (used for leaf hashing).
     fn hash_slice(&self, vals: &[Self::F]) -> Self::Digest;
@@ -99,7 +99,7 @@ impl<F, Digest, H, C> Hasher<F, Digest, H, C> {
 impl<F, Digest, H, C> MerkleHasher for Hasher<F, Digest, H, C>
 where
     F: Field,
-    Digest: 'static + Copy + Send + Sync,
+    Digest: 'static + Copy + Send + Sync + PartialEq,
     H: 'static + Send + Sync + CryptographicHasher<F, Digest>,
     C: 'static + Send + Sync + PseudoCompressionFunction<Digest, 2>,
 {

@@ -17,7 +17,7 @@ use openvm_stark_backend::{
     prover::{
         metal::{
             bn254_poseidon2_permute, ef4_codeword, gpu_hasher, merkle_layers, rs_commit,
-            stack_commit, stats, test_hooks::set_fail_point, FailPoint, GpuHasher,
+            stack_commit, stats, test_hooks::set_fail_point, FailPoint,
         },
         stacked_pcs::{rs_code_matrix, stacked_matrix, StackedLayout},
         ColMajorMatrix, MatrixDimensions, TraceCommitter,
@@ -141,10 +141,7 @@ fn the_config_declares_its_constants() {
     let config = config();
     let params: &Bn254Poseidon2Params = config.hasher().bn254_poseidon2().expect("declared");
     assert!(*params == bn254_poseidon2_params());
-    assert!(matches!(
-        gpu_hasher(config.hasher()),
-        Some(GpuHasher::Bn254(_))
-    ));
+    assert!(gpu_hasher(config.hasher()).is_some());
     // Permutations given without their constants are not run on the GPU.
     let config = BabyBearBn254Poseidon2Config::new_from_perms(
         SystemParams::new_for_testing(10),

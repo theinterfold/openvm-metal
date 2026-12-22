@@ -107,19 +107,14 @@ mod mac {
             d.gkr_gpu,
             d.gkr_input_gpu
         );
-        let fallbacks = d.ntt_fallback
-            + d.merkle_fallback
-            + d.whir_fallback
-            + d.stacked_fallback
-            + d.zerocheck_fallback
-            + d.grind_fallback
-            + d.gkr_fallback
-            + d.gkr_input_fallback;
+        let fallbacks = d.fallbacks();
         println!("GPU fallbacks to the CPU: {fallbacks}");
 
         if metal_on {
             if d.ntt_gpu == 0 || d.merkle_gpu == 0 || d.whir_gpu == 0 {
-                return Err(format!("expected NTT, Merkle and WHIR steps on the GPU: {d:?}"));
+                return Err(format!(
+                    "expected NTT, Merkle and WHIR steps on the GPU: {d:?}"
+                ));
             }
             if fallbacks != 0 {
                 return Err(format!("a GPU step fell back to the CPU: {d:?}"));

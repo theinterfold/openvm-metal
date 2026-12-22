@@ -4,6 +4,7 @@
 
 use std::{
     any::TypeId,
+    marker::PhantomData,
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -13,6 +14,7 @@ use openvm_metal_common::{
 use p3_baby_bear::{
     BabyBear, BABYBEAR_RC16_EXTERNAL_FINAL, BABYBEAR_RC16_EXTERNAL_INITIAL, BABYBEAR_RC16_INTERNAL,
 };
+use p3_bn254::Bn254;
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_util::log2_strict_usize;
 use tracing::info_span;
@@ -20,7 +22,7 @@ use tracing::info_span;
 use super::{
     fallback, injected_failure,
     store::{DigestLayers, PcsStore},
-    word, FailPoint, GpuHasher, Path, MERKLE_GPU,
+    word, FailPoint, GpuHasher, HashKind, Path, MERKLE_GPU,
 };
 use crate::hasher::{Bn254Poseidon2Params, Bn254Poseidon2Rounds, MerkleHasher};
 
@@ -139,10 +141,10 @@ pub(super) enum Hash {
 }
 
 /// The hash `gpu` names, or `None` if the kernels cannot run it.
-fn hash_of(gpu: GpuHasher<'_>) -> Option<Hash> {
-    match gpu {
-        GpuHasher::BabyBear => Some(Hash::BabyBear),
-        GpuHasher::Bn254(params) => Bn254Consts::new(params).map(|c| Hash::Bn254(Arc::new(c))),
+fn hash_of(kind: HashKind<'_>) -> Option<Hash> {
+    match kind {
+        HashKind::BabyBear => Some(Hash::BabyBear),
+        HashKind::Bn254(params) => Bn254Consts::new(params).map(|c| Hash::Bn254(Arc::new(c))),
     }
 }
 
@@ -150,22 +152,27 @@ fn hash_of(gpu: GpuHasher<'_>) -> Option<Hash> {
 /// Poseidon2 (digests `[BabyBear; 8]`), or with BN254 Poseidon2 (digests `[Bn254; 1]`) when the
 /// hasher declares its constants ([`MerkleHasher::bn254_poseidon2`]) and
 /// `OPENVM_METAL_BN254_HASH` is not `0`. `None`: the CPU hashes.
-pub(super) fn gpu_hasher<H: MerkleHasher>(hasher: &H) -> Option<GpuHasher<'_>> {
+pub(super) fn gpu_hasher<H: MerkleHasher>(hasher: &H) -> Option<GpuHasher<'_, H::Digest>> {
     if TypeId::of::<H::F>() != TypeId::of::<BabyBear>() {
         return None;
     }
+    let of = |kind| {
+        Some(GpuHasher {
+            kind,
+            _digest: PhantomData,
+        })
+    };
     if TypeId::of::<H::Digest>() == TypeId::of::<[BabyBear; 8]>() {
-        return Some(GpuHasher::BabyBear);
+        return of(HashKind::BabyBear);
     }
     static BN254: LazyLock<bool> =
         LazyLock::new(|| std::env::var("OPENVM_METAL_BN254_HASH").map_or(true, |v| v != "0"));
-    let params = hasher.bn254_poseidon2()?;
-    // The digest is `[Bn254; 1]`: 4 little-endian 64-bit limbs.
-    (*BN254
-        && std::mem::size_of::<H::Digest>() == DIGEST_BYTES
-        && std::mem::align_of::<H::Digest>() == 8
-        && hash_of(GpuHasher::Bn254(params)).is_some())
-    .then_some(GpuHasher::Bn254(params))
+    let kind = HashKind::Bn254(hasher.bn254_poseidon2()?);
+    if !*BN254 || TypeId::of::<H::Digest>() != TypeId::of::<[Bn254; 1]>() {
+        return None;
+    }
+    hash_of(kind)?;
+    of(kind)
 }
 
 /// Plonky3's `default_babybear_poseidon2_16` constants, in the form the kernels read.
@@ -211,27 +218,29 @@ pub(super) fn available<H: MerkleHasher>(hasher: &H) -> bool {
 }
 
 /// Byte sizes of one GPU Merkle tree; see [`plan`].
-pub(super) struct MerklePlan {
+pub(super) struct MerklePlan<D> {
     hash: Hash,
     rows_bytes: usize,
     /// Layers below the query-stride layer (they only feed the layers above) and the others.
     scratch_bytes: usize,
     kept_bytes: usize,
     log_rpq: usize,
+    /// The digest type of the tree, from the [`GpuHasher`] it was planned for.
+    _digest: PhantomData<fn() -> D>,
 }
 
 /// The GPU tree handles rows of 1 to 2^20 BabyBear values, a power-of-two height from
 /// `min_gpu_len` to 2^31, and a power-of-two `rows_per_query` up to the height, with every buffer
 /// within the device limit. Anything else runs the CPU code.
-pub(super) fn plan(
+pub(super) fn plan<D>(
     ctx: &MetalContext,
-    gpu: GpuHasher<'_>,
+    gpu: GpuHasher<'_, D>,
     vals_len: usize,
     width: usize,
     height: usize,
     rows_per_query: usize,
-) -> Option<MerklePlan> {
-    let hash = hash_of(gpu)?;
+) -> Option<MerklePlan<D>> {
+    let hash = hash_of(gpu.kind)?;
     if height < ctx.min_gpu_len.max(2)
         || height > MAX_HEIGHT
         || !height.is_power_of_two()
@@ -253,13 +262,14 @@ pub(super) fn plan(
         scratch_bytes: layer_digests(0, log_rpq).checked_mul(DIGEST_BYTES)?,
         kept_bytes: layer_digests(log_rpq, log_height + 1).checked_mul(DIGEST_BYTES)?,
         log_rpq,
+        _digest: PhantomData,
     };
     let max = ctx.max_buffer_len();
     (plan.rows_bytes <= max && plan.scratch_bytes <= max && plan.kept_bytes <= max).then_some(plan)
 }
 
 pub(super) fn merkle_layers<F: Copy + Send + Sync + 'static, D: Copy>(
-    gpu: GpuHasher<'_>,
+    gpu: GpuHasher<'_, D>,
     vals: &[F],
     width: usize,
     height: usize,
@@ -284,7 +294,7 @@ pub(super) fn merkle_layers<F: Copy + Send + Sync + 'static, D: Copy>(
 
 fn gpu_layers<F: Copy + Send + Sync + 'static, D: Copy>(
     ctx: &'static MetalContext,
-    plan: &MerklePlan,
+    plan: &MerklePlan<D>,
     vals: &[F],
     width: usize,
     height: usize,
@@ -304,16 +314,17 @@ fn gpu_layers<F: Copy + Send + Sync + 'static, D: Copy>(
 
 /// The buffers of one GPU tree: digest layer `k` (`height >> k` digests) at a digest offset in
 /// `scratch` for `k < log_rpq`, else in `kept`.
-pub(super) struct TreeBufs {
+pub(super) struct TreeBufs<D> {
     hash: Hash,
     scratch: PooledBuffer,
     kept: PooledBuffer,
     /// `(offset, digests)` of every layer in its buffer.
     offsets: Vec<(usize, usize)>,
     log_rpq: usize,
+    _digest: PhantomData<fn() -> D>,
 }
 
-impl TreeBufs {
+impl<D> TreeBufs<D> {
     fn layer(&self, k: usize) -> (&PooledBuffer, usize, usize) {
         let (offset, n) = self.offsets[k];
         let buf = if k < self.log_rpq {
@@ -327,19 +338,17 @@ impl TreeBufs {
 
 /// The digest layers of a finished GPU tree, from the layer after the `rows_per_query`
 /// compressions to the root, in one pooled buffer.
-pub(super) struct GpuTree {
+pub(super) struct GpuTree<D> {
     kept: PooledBuffer,
     offsets: Vec<(usize, usize)>,
+    _digest: PhantomData<fn() -> D>,
 }
 
-impl GpuTree {
-    /// The layers as host copies. `D` is the digest type of the tree's hasher: 32 bytes, either
-    /// 8 BabyBear words or 4 little-endian 64-bit limbs of a BN254 element, as the CPU code stores
-    /// them.
-    pub(super) fn layers<D: Copy>(&self) -> Vec<Vec<D>> {
-        assert_eq!(std::mem::size_of::<D>(), DIGEST_BYTES);
-        // SAFETY: the GPU work finished and wrote every digest in the CPU layout of `D` (the
-        // callers' contract).
+impl<D: Copy> GpuTree<D> {
+    /// The layers as host copies.
+    pub(super) fn layers(&self) -> Vec<Vec<D>> {
+        // SAFETY: the GPU work finished and wrote every digest. The tree was planned for a
+        // `GpuHasher<D>`, which exists only for the digest type its kernels write.
         let all = unsafe { self.kept.as_slice::<D>() };
         self.offsets
             .iter()
@@ -347,12 +356,10 @@ impl GpuTree {
             .collect()
     }
 
-    /// The layers, left in their pooled buffer. `D` as for [`Self::layers`].
-    pub(super) fn into_layers<D: Copy>(self) -> DigestLayers<D> {
-        assert_eq!(std::mem::size_of::<D>(), DIGEST_BYTES);
+    /// The layers, left in their pooled buffer.
+    pub(super) fn into_layers(self) -> DigestLayers<D> {
         let len = self.offsets.last().map_or(0, |&(o, n)| o + n);
-        // SAFETY: the GPU work finished and wrote the first `len` digests in the CPU layout of
-        // `D` (the callers' contract); the spans are inside.
+        // SAFETY: as in `layers`; the first `len` digests were written and the spans are inside.
         unsafe { DigestLayers::from_parts(PcsStore::from_pooled(self.kept, len), self.offsets) }
     }
 }
@@ -366,16 +373,16 @@ fn check_hash(hash: &Hash) -> Result<(), MetalError> {
 }
 
 /// [`check_hash`] for the tree in `bufs`.
-pub(super) fn check_tree(bufs: &TreeBufs) -> Result<(), MetalError> {
+pub(super) fn check_tree<D>(bufs: &TreeBufs<D>) -> Result<(), MetalError> {
     check_hash(&bufs.hash)
 }
 
 /// The buffers for a tree of `height` rows; see [`TreeBufs`].
-pub(super) fn tree_bufs(
+pub(super) fn tree_bufs<D>(
     ctx: &'static MetalContext,
-    plan: &MerklePlan,
+    plan: &MerklePlan<D>,
     height: usize,
-) -> Result<TreeBufs, MetalError> {
+) -> Result<TreeBufs<D>, MetalError> {
     let log_height = log2_strict_usize(height);
     let mut offsets = Vec::with_capacity(log_height + 1);
     let (mut scratch_at, mut kept_at) = (0, 0);
@@ -395,14 +402,15 @@ pub(super) fn tree_bufs(
         kept: ctx.pooled(plan.kept_bytes)?,
         offsets,
         log_rpq: plan.log_rpq,
+        _digest: PhantomData,
     })
 }
 
 /// Records the hashing of the `height` rows of `width` words in `rows` and every layer's
 /// compression into `batch`. `plan` must come from [`plan`] for the same sizes.
-pub(super) fn encode_tree_in<'b>(
+pub(super) fn encode_tree_in<'b, D>(
     batch: &mut Batch<'_, 'b>,
-    bufs: &'b TreeBufs,
+    bufs: &'b TreeBufs<D>,
     rows: &'b MetalBuffer,
     width: usize,
     height: usize,
@@ -473,7 +481,7 @@ pub(super) fn encode_tree_in<'b>(
 }
 
 /// The tree layers that stay, after the GPU work finished; the scratch layers go back to the pool.
-pub(super) fn finish_tree(bufs: TreeBufs) -> GpuTree {
+pub(super) fn finish_tree<D>(bufs: TreeBufs<D>) -> GpuTree<D> {
     let TreeBufs {
         kept,
         offsets,
@@ -483,19 +491,20 @@ pub(super) fn finish_tree(bufs: TreeBufs) -> GpuTree {
     GpuTree {
         kept,
         offsets: offsets[log_rpq..].to_vec(),
+        _digest: PhantomData,
     }
 }
 
 /// Hashes the `height` rows of `width` words in `rows` and builds every layer on the GPU.
 /// `plan` must come from [`plan`] for the same sizes.
-pub(super) fn encode_tree(
+pub(super) fn encode_tree<D>(
     ctx: &'static MetalContext,
-    plan: &MerklePlan,
+    plan: &MerklePlan<D>,
     rows: &MetalBuffer,
     width: usize,
     height: usize,
     rows_per_query: usize,
-) -> Result<GpuTree, MetalError> {
+) -> Result<GpuTree<D>, MetalError> {
     assert!(
         rows.len() >= plan.rows_bytes,
         "openvm-metal: Merkle rows buffer too small"

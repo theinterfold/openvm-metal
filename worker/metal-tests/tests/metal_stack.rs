@@ -127,7 +127,7 @@ fn stack_commit_matches_reference() {
         poison();
         let before = stats();
         let out = stack_commit::<BabyBear, Digest>(
-            Some(GpuHasher::BabyBear),
+            Some(GpuHasher::baby_bear()),
             &views,
             &layout,
             log_blowup,

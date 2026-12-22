@@ -12,12 +12,14 @@ mod merkle;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod ntt;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-mod stacked;
-#[cfg(all(feature = "metal", target_os = "macos"))]
 mod stack;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod stacked;
 mod store;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod whir;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod zerocheck;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -55,9 +57,15 @@ pub struct MetalStats {
     /// groups, the trace values), and Metal failures there.
     pub stacked_gpu: u64,
     pub stacked_fallback: u64,
+    /// Traces whose PLE fold and MLE folds the GPU did, and Metal failures there (each sends all
+    /// GPU traces back to the CPU).
+    pub zerocheck_gpu: u64,
+    pub zerocheck_fallback: u64,
     /// Proof-of-work grinds the GPU searched, and Metal failures there.
     pub grind_gpu: u64,
     pub grind_fallback: u64,
+    /// Traces whose round 0 the GPU did.
+    pub zerocheck_round0_gpu: u64,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -85,9 +93,15 @@ pub(crate) static STACKED_GPU: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 static STACKED_FALLBACK: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static ZEROCHECK_GPU: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static ZEROCHECK_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) static GRIND_GPU: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 static GRIND_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) static ZEROCHECK_ROUND0_GPU: AtomicU64 = AtomicU64::new(0);
 
 /// The counters since the process started; all zero without Metal.
 pub fn stats() -> MetalStats {
@@ -106,8 +120,11 @@ pub fn stats() -> MetalStats {
             whir_fallback: WHIR_FALLBACK.load(Relaxed),
             stacked_gpu: STACKED_GPU.load(Relaxed),
             stacked_fallback: STACKED_FALLBACK.load(Relaxed),
+            zerocheck_gpu: ZEROCHECK_GPU.load(Relaxed),
+            zerocheck_fallback: ZEROCHECK_FALLBACK.load(Relaxed),
             grind_gpu: GRIND_GPU.load(Relaxed),
             grind_fallback: GRIND_FALLBACK.load(Relaxed),
+            zerocheck_round0_gpu: ZEROCHECK_ROUND0_GPU.load(Relaxed),
         }
     }
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -126,6 +143,7 @@ pub(crate) enum Path {
     Ntt,
     Whir,
     Stacked,
+    Zerocheck,
     Grind,
 }
 
@@ -140,6 +158,7 @@ pub(crate) fn fallback(path: Path, what: &str, error: &dyn std::fmt::Display) {
         Path::Ntt => &NTT_FALLBACK,
         Path::Whir => &WHIR_FALLBACK,
         Path::Stacked => &STACKED_FALLBACK,
+        Path::Zerocheck => &ZEROCHECK_FALLBACK,
         Path::Grind => &GRIND_FALLBACK,
     };
     counter.fetch_add(1, Relaxed);
@@ -184,6 +203,15 @@ pub enum FailPoint {
     /// The trace commit's stacking and RS encoding, after the GPU wrote the stacked matrix, the
     /// codeword and the tree.
     Stack = 12,
+    /// The pooled buffers of the GPU zerocheck state.
+    ZerocheckSetup = 40,
+    /// A GPU zerocheck fold (the PLE fold and every MLE fold), after the GPU wrote.
+    ZerocheckFold = 41,
+    /// Reading a GPU trace back for the CPU (the hand-off of the MLE rounds).
+    ZerocheckHandoff = 42,
+    /// Not a failure: changes one value of the GPU PLE fold, as a negative control for
+    /// `OPENVM_METAL_CHECK=1`.
+    ZerocheckCorrupt = 43,
     /// A WHIR sumcheck fold on the resident state, after the GPU wrote the folded values.
     WhirFold = 13,
     /// Only the WHIR resident sumcheck state: the evaluation form runs (the batched MLE and the
@@ -191,6 +219,8 @@ pub enum FailPoint {
     WhirState = 14,
     /// The proof-of-work search on the GPU.
     Grind = 15,
+    /// The GPU round 0 (after the GPU wrote; the CPU then computes the polynomials).
+    ZerocheckRound0 = 44,
 }
 
 /// `Err` when a test asked for a failure at `point`; always `Ok` without `metal-test-hooks`.
@@ -198,9 +228,17 @@ pub enum FailPoint {
 pub(crate) fn injected_failure(point: FailPoint) -> Result<(), openvm_metal_common::MetalError> {
     #[cfg(feature = "metal-test-hooks")]
     if test_hooks::FAIL.load(std::sync::atomic::Ordering::Relaxed) == point as u8 {
-        return Err(openvm_metal_common::MetalError(format!(
-            "injected test failure at {point:?}"
-        )));
+        // `set_fail_skip(n)`: the first `n` visits of the point still succeed.
+        let skipped = test_hooks::SKIP.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| n.checked_sub(1),
+        );
+        if skipped.is_err() {
+            return Err(openvm_metal_common::MetalError(format!(
+                "injected test failure at {point:?}"
+            )));
+        }
     }
     let _ = point;
     Ok(())
@@ -214,6 +252,12 @@ pub mod test_hooks {
     use super::FailPoint;
 
     pub(super) static FAIL: AtomicU8 = AtomicU8::new(FailPoint::None as u8);
+    pub(super) static SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The next `n` visits of the failing point succeed; later ones fail.
+    pub fn set_fail_skip(n: u64) {
+        SKIP.store(n, Relaxed);
+    }
 
     /// Makes every later Metal step at `point` fail until reset with `FailPoint::None`.
     pub fn set_fail_point(point: FailPoint) {
@@ -568,11 +612,7 @@ pub struct StackedGpu<'a> {
 
 impl<'a> StackedGpu<'a> {
     /// `values` is the column-major matrix. `None`: this matrix never runs on the GPU.
-    pub fn new<F: p3_field::Field>(
-        values: &'a [F],
-        height: usize,
-        l_skip: usize,
-    ) -> Option<Self> {
+    pub fn new<F: p3_field::Field>(values: &'a [F], height: usize, l_skip: usize) -> Option<Self> {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
             if values.is_empty() {
@@ -672,6 +712,118 @@ pub fn poseidon2_permute<F: Copy + Send + Sync + 'static>(states: &mut [[F; 16]]
     }
 }
 
+/// One matrix of a trace for [`zerocheck_fold_ple`]: row-major `height x width`, folded as its
+/// rotation (rows shifted by one) when `rot`.
+pub struct ZcMat<'a, F> {
+    pub values: &'a [F],
+    pub width: usize,
+    pub rot: bool,
+}
+
+/// One trace for [`zerocheck_fold_ple`]: its matrices in the order the CPU backend folds them.
+pub struct ZcTrace<'a, F, EF> {
+    pub mats: Vec<ZcMat<'a, F>>,
+    /// Rows of every matrix, a power of two.
+    pub height: usize,
+    /// The trace's constraint and interaction tape, for the GPU evaluation of the MLE rounds.
+    /// Without it (or when it does not fit the kernels) the trace is folded on the GPU only if
+    /// the GPU evaluation is off.
+    pub program: Option<GpuProgram<F, EF>>,
+}
+
+/// What fills an input register of a [`GpuProgram`].
+#[derive(Clone, Copy, Debug)]
+pub enum GpuInput {
+    /// Column `col` of view `view` (the order of [`ZcTrace::mats`]).
+    Col { view: usize, col: usize },
+    /// `is_first_row` (0), `is_transition` (1) or `is_last_row` (2).
+    Sel(u8),
+}
+
+/// One trace's tape for the MLE-round kernel; see `Tape::gpu_ops` in the CPU backend.
+pub struct GpuProgram<F, EF> {
+    /// Four words per op.
+    pub ops: Vec<[u32; 4]>,
+    /// Registers: the inputs, then the constants, then temporaries.
+    pub n_regs: usize,
+    pub inputs: Vec<GpuInput>,
+    pub consts: Vec<F>,
+    /// Root weights by sum (zerocheck, numerator, denominator) and group of four roots.
+    pub weights: [Vec<[EF; 4]>; 3],
+    /// Points `X = 1..=n_x` the kernel evaluates.
+    pub n_x: usize,
+}
+
+/// The folded columns of one trace on the GPU, column-major: column `c` of the views laid end to
+/// end is `values[c * num_x..(c + 1) * num_x]`.
+pub struct GpuBlock<'a, EF> {
+    pub values: &'a [EF],
+    pub num_x: usize,
+    /// Width of each view.
+    pub widths: &'a [usize],
+}
+
+/// Folded traces held on the GPU between the PLE fold and the end of the MLE rounds. Not
+/// constructible without Metal.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use zerocheck::ZerocheckGpu;
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+pub struct ZerocheckGpu<EF>(std::convert::Infallible, std::marker::PhantomData<EF>);
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+impl<EF: p3_field::Field + 'static> ZerocheckGpu<EF> {
+    pub fn is_resident(&self, _t: usize) -> bool {
+        match self.0 {}
+    }
+    pub fn block(&self, _t: usize) -> Option<GpuBlock<'_, EF>> {
+        match self.0 {}
+    }
+    pub fn fold_mle(&mut self, _r: EF) -> Result<(), String> {
+        match self.0 {}
+    }
+    pub fn release(&mut self, _t: usize) {
+        match self.0 {}
+    }
+    pub fn eval_ready(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn defer_fold(&mut self, _r: EF) {
+        match self.0 {}
+    }
+    pub fn eval_round(&mut self, _sels: &[[EF; 2]]) -> Result<Vec<Option<Vec<[EF; 3]>>>, String> {
+        match self.0 {}
+    }
+    pub fn read_row_major(&self, _t: usize) -> Option<Vec<(Vec<EF>, usize)>> {
+        match self.0 {}
+    }
+}
+
+/// The PLE fold of the batch-constraint sumcheck on the GPU. `traces[t]` is `Some` for traces the
+/// GPU may take; `weights` are the CPU code's barycentric weights of `r_0` (the scaling factor
+/// included), one per row of a block. Large traces are folded into column-major pooled buffers
+/// (see [`ZerocheckGpu`]); the others, and all of them without Metal, are for the CPU code.
+/// `None`: nothing went to the GPU.
+pub fn zerocheck_fold_ple<F, EF>(
+    l_skip: usize,
+    traces: &[Option<ZcTrace<'_, F, EF>>],
+    weights: &[EF],
+    eq_trees: &[Vec<EF>],
+) -> Option<ZerocheckGpu<EF>>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        zerocheck::fold_ple(l_skip, traces, weights, eq_trees)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (l_skip, traces, weights, eq_trees);
+        None
+    }
+}
+
 /// Searches the smallest proof-of-work witness for a BabyBear Poseidon2 duplex sponge on the GPU.
 ///
 /// `state` is the sponge state the next permutation starts from, with the witness going into
@@ -691,6 +843,97 @@ pub fn grind_babybear<F: Copy + 'static>(state: &[F; 16], slot: usize, bits: usi
         let _ = (state, slot, bits);
         None
     }
+}
+
+/// What fills an input register of a [`Round0Program`] at a round-0 point.
+#[derive(Clone, Copy, Debug)]
+pub enum Round0Fill {
+    /// The local value of transformed column `t`.
+    Local(usize),
+    /// Column `t` one row later.
+    Rot(usize),
+    /// `is_first_row` (0), `is_transition` (1) or `is_last_row` (2).
+    Sel(u8),
+}
+
+/// One tape of a [`Round0Program`]: ops as in [`GpuProgram`], and the root weights by sum.
+pub struct Round0Tape<EF> {
+    pub ops: Vec<[u32; 4]>,
+    pub n_regs: usize,
+    pub weights: [Vec<[EF; 4]>; 3],
+}
+
+/// One trace's round 0 for the GPU: the columns to transform on `l_skip`-point blocks, the tapes
+/// (zerocheck only, LogUp only, all sums) and the tables of the transforms, as the CPU backend's
+/// `CosetMap` has them. Tables hold base-field values, flattened as `[layer][j]`, `[c][p]`,
+/// `[c][z]` and `[kind][c][z * 3 + s]`.
+pub struct Round0Program<F, EF> {
+    pub l_skip: usize,
+    pub n_cosets: usize,
+    /// Distinct `(part, column)` the tape reads; `rot[t]` says whether column `t` is read at the
+    /// next row too.
+    pub cols: Vec<(usize, usize)>,
+    pub rot: Vec<bool>,
+    pub fills: Vec<Round0Fill>,
+    pub consts: Vec<F>,
+    pub tapes: [Option<Round0Tape<EF>>; 3],
+    /// Per coset, the tape it runs.
+    pub tape_of: Vec<Option<usize>>,
+    pub dif_tw: Vec<F>,
+    pub dit_tw: Vec<F>,
+    pub twist: Vec<F>,
+    pub last: Vec<F>,
+    pub sel: Vec<F>,
+}
+
+/// One trace for [`zerocheck_round0`].
+pub struct Round0Trace<'a, F, EF> {
+    /// The trace parts, row-major, as the program's columns index them.
+    pub parts: Vec<(&'a [F], usize)>,
+    /// Rows of every part, a power of two.
+    pub height: usize,
+    /// One `eq` weight per block of `2^l_skip` rows.
+    pub eq: &'a [EF],
+    pub program: Round0Program<F, EF>,
+}
+
+/// Round 0 of the batch-constraint sumcheck on the GPU for every trace it can take: the sums
+/// over the blocks of `eq * (tape sum)` at each point `z` of each coset `c` and for each sum
+/// (zerocheck, numerator, denominator), at index `(c * 2^l_skip + z) * 3 + sum`, before the
+/// constant terms. `None` per trace: run the CPU code (small or wide traces, other fields, a Metal
+/// failure).
+pub fn zerocheck_round0<F, EF>(traces: &[Option<Round0Trace<'_, F, EF>>]) -> Vec<Option<Vec<EF>>>
+where
+    F: p3_field::Field,
+    EF: p3_field::ExtensionField<F>,
+{
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        zerocheck::round0(traces)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        (0..traces.len()).map(|_| None).collect()
+    }
+}
+
+/// Traces below this many rows stay with the CPU zerocheck code (`OPENVM_METAL_ZEROCHECK_MIN_ROWS`
+/// overrides the default of `2^14`).
+pub fn zerocheck_min_rows() -> usize {
+    std::env::var("OPENVM_METAL_ZEROCHECK_MIN_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1 << 14)
+}
+
+/// The base-2 logarithm of the row count at and below which a GPU trace is handed to the CPU
+/// after an MLE fold (`OPENVM_METAL_ZEROCHECK_HANDOFF_LOG`, default 7): the last rounds are too
+/// small for a command buffer each.
+pub fn zerocheck_handoff_log() -> usize {
+    std::env::var("OPENVM_METAL_ZEROCHECK_HANDOFF_LOG")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7)
 }
 
 /// `OPENVM_METAL_CHECK=1`: callers rerun the CPU code and compare (slow; for testing).

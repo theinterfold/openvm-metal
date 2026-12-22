@@ -29,6 +29,7 @@ const SHADERS: &[&str] = &[
     include_str!("../shaders/logup.metal"),
     include_str!("../shaders/stacked.metal"),
     include_str!("../shaders/stack.metal"),
+    include_str!("../shaders/zerocheck.metal"),
     include_str!("../shaders/grind.metal"),
 ];
 
@@ -55,11 +56,21 @@ const KERNELS: &[&str] = &[
     "stacked_g",
     "stack_tile",
     "stack_zero",
+    "zc_fold_ple",
+    "zc_fold_mle",
     "whir_cm_partials",
     "whir_cm_fold",
     "whir_pow_table",
     "whir_eq_step",
     "grind_search",
+    "zc_eval_tape_a",
+    "zc_eval_tape_b",
+    "zc_round0_l2_a",
+    "zc_round0_l2_b",
+    "zc_round0_l3_a",
+    "zc_round0_l3_b",
+    "zc_round0_l4_a",
+    "zc_round0_l4_b",
 ];
 
 /// A Metal operation that failed. Callers fall back to the CPU code.

@@ -100,7 +100,9 @@ impl<EF> std::ops::DerefMut for GkrInputEvals<EF> {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if let Some((buf, len)) = &self.gpu {
             // SAFETY: as in `deref`; `&mut self` makes this the only view.
-            return unsafe { std::slice::from_raw_parts_mut(buf.contents() as *mut Frac<EF>, *len) };
+            return unsafe {
+                std::slice::from_raw_parts_mut(buf.contents() as *mut Frac<EF>, *len)
+            };
         }
         &mut self.host
     }
@@ -161,7 +163,13 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
             super::metal_gkr::try_fractional_sumcheck::<SC, TS>(transcript, evals, assert_zero)
         {
             if let Some(reference) = reference {
-                super::metal_gkr::check_against_cpu(&result, transcript, reference, evals, assert_zero);
+                super::metal_gkr::check_against_cpu(
+                    &result,
+                    transcript,
+                    reference,
+                    evals,
+                    assert_zero,
+                );
             }
             return result;
         }

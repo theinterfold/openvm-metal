@@ -111,6 +111,7 @@ mod mac {
             + d.merkle_fallback
             + d.whir_fallback
             + d.stacked_fallback
+            + d.zerocheck_fallback
             + d.grind_fallback
             + d.gkr_fallback
             + d.gkr_input_fallback;
@@ -171,6 +172,9 @@ mod mac {
             whir_fallback: b.whir_fallback - a.whir_fallback,
             stacked_gpu: b.stacked_gpu - a.stacked_gpu,
             stacked_fallback: b.stacked_fallback - a.stacked_fallback,
+            zerocheck_gpu: b.zerocheck_gpu - a.zerocheck_gpu,
+            zerocheck_fallback: b.zerocheck_fallback - a.zerocheck_fallback,
+            zerocheck_round0_gpu: b.zerocheck_round0_gpu - a.zerocheck_round0_gpu,
             grind_gpu: b.grind_gpu - a.grind_gpu,
             grind_fallback: b.grind_fallback - a.grind_fallback,
         }
